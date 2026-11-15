@@ -1,56 +1,71 @@
-import { lazy, Suspense, useEffect } from "react";
-import { BrowserRouter, Navigate, Route, Routes } from "react-router";
+import { Suspense, useEffect, useLayoutEffect, type ReactNode } from "react";
+import { BrowserRouter, Navigate, Outlet, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import "./App.css";
 import { warmCuratedCache } from "./helpers/curatedCache";
 import AnalyticsRouteTracker from "./components/AnalyticsRouteTracker";
 import AuthModal from "./components/AuthModal";
+import ErrorBoundary from "./components/ErrorBoundary";
+import MessagePage from "./components/MessagePage";
+import { lazyRoute, useRetryFailedRoutesOnNavigation } from "./helpers/lazyRoute";
+import { reloadOnceForStaleChunk } from "./helpers/staleChunk";
 import { AnnotationProvider } from "./contexts/annotationContexts";
-import { AuthProvider } from "./contexts/authContext";
+import { AuthProvider, useAuth } from "./contexts/authContext";
 import { FileProvider } from "./contexts/fileContexts";
-import LandingPage from "./routes/LandingPage";
+import DesignShell from "./components/DesignShell";
+import CaseRoute from "./routes/CaseRoute";
+import ShowcaseCaseRoute from "./routes/ShowcaseCaseRoute";
+import { useShowcaseAccess } from "./helpers/useShowcaseAccess";
 import ComparePage from "./routes/ComparePage";
 import Homepage from "./routes/Homepage";
 import TeamPage from "./routes/TeamPage/index";
+import ScrollToTop from "./components/ScrollToTop";
+import RouteTitle from "./components/RouteTitle";
 import ScrollToTopButton from "./components/ScrollToTopButton";
+import { DARK_ROUTE_CLASS, isDarkRoute } from "./helpers/routeSurface";
 
 // The viewer routes pull in the WebGL stack (NiiVue + Cornerstone + three.js), which
 // is the bulk of the JS bundle. Code-split them so the landing + dataset pages don't
 // download the viewer up front — they only load it when a case is actually opened.
-const VisualizationPage = lazy(() => import("./routes/VisualizationPage"));
-const CompareViewerPage = lazy(() => import("./routes/CompareViewerPage"));
-const UploadPage = lazy(() => import("./routes/UploadPage"));
-const LiveRoomPage = lazy(() => import("./liveRooms/LiveRoomPage"));
-const SoloChallengePage = lazy(() => import("./education/SoloChallengePage"));
-const QuizPracticePage = lazy(() => import("./education/QuizPracticePage"));
-const SettingsPage = lazy(() => import("./routes/Settings"));
-const ProfileSettings = lazy(() => import("./routes/Settings/ProfileSettings"));
-const PlanSettings = lazy(() => import("./routes/Settings/PlanSettings"));
-const HistorySettings = lazy(() => import("./routes/Settings/HistorySettings"));
-const PrivacySettings = lazy(() => import("./routes/Settings/PrivacySettings"));
+const VisualizationPage = lazyRoute(() => import("./routes/VisualizationPage"));
+const CompareViewerPage = lazyRoute(() => import("./routes/CompareViewerPage"));
+const UploadPage = lazyRoute(() => import("./routes/UploadPage"));
+const LiveRoomPage = lazyRoute(() => import("./liveRooms/LiveRoomPage"));
+const SoloChallengePage = lazyRoute(() => import("./education/SoloChallengePage"));
+const QuizPracticePage = lazyRoute(() => import("./education/QuizPracticePage"));
+const SettingsPage = lazyRoute(() => import("./routes/Settings"));
+const ProfileSettings = lazyRoute(() => import("./routes/Settings/ProfileSettings"));
+const PlanSettings = lazyRoute(() => import("./routes/Settings/PlanSettings"));
+const HistorySettings = lazyRoute(() => import("./routes/Settings/HistorySettings"));
+const PrivacySettings = lazyRoute(() => import("./routes/Settings/PrivacySettings"));
 // Admin-only sections: split out so the charts and the account list stay out of
 // everyone else's bundle.
-const AnalyticsSettings = lazy(() => import("./routes/Settings/AnalyticsSettings"));
-const PeopleSettings = lazy(() => import("./routes/Settings/PeopleSettings"));
-const SignupRedirect = lazy(() => import("./routes/SignupRedirect"));
-const ResetPassword = lazy(() => import("./routes/ResetPassword"));
-const VerifyEmail = lazy(() => import("./routes/VerifyEmail"));
-const LegalPage = lazy(() => import("./routes/LegalPage"));
-const SharePatientCard = lazy(() => import("./routes/SharePatientCard"));
-const RotatingHeartLoader = lazy(() => import("./components/Loading"));
+const AnalyticsSettings = lazyRoute(() => import("./routes/Settings/AnalyticsSettings"));
+const PeopleSettings = lazyRoute(() => import("./routes/Settings/PeopleSettings"));
+const DiagnosticsSettings = lazyRoute(() => import("./routes/Settings/DiagnosticsSettings"));
+const SignupRedirect = lazyRoute(() => import("./routes/SignupRedirect"));
+const ResetPassword = lazyRoute(() => import("./routes/ResetPassword"));
+const VerifyEmail = lazyRoute(() => import("./routes/VerifyEmail"));
+const LegalPage = lazyRoute(() => import("./routes/LegalPage"));
+const ContactPage = lazyRoute(() => import("./routes/ContactPage"));
+const SharePatientCard = lazyRoute(() => import("./routes/SharePatientCard"));
+// Charts over the three datasets; split out so the library page does not carry them.
+const StatisticsPage = lazyRoute(() => import("./routes/Statistics"));
 
 const BASENAME = import.meta.env.VITE_BASENAME;
 
 // Lightweight fallback shown while a lazy route chunk loads (intentionally avoids the
-// three.js loader so the fallback itself stays out of the main bundle).
+// three.js loader so the fallback itself stays out of the main bundle). It paints
+// in the colour of the page that is coming, so a direct load of a light page no
+// longer flashes a black screen first.
 function RouteFallback() {
+  const dark = isDarkRoute(useLocation().pathname);
   return (
     <div
+      role="status"
+      aria-label="Loading page"
+      className="route-fallback"
       style={{
-        minHeight: "100vh",
-        display: "flex",
-        alignItems: "center",
-        justifyContent: "center",
-        background: "#08090b",
+        background: dark ? "#08090b" : "var(--paper)",
       }}
     >
       <div
@@ -59,111 +74,183 @@ function RouteFallback() {
           width: 28,
           height: 28,
           borderRadius: "50%",
-          border: "2px solid rgba(255,255,255,0.15)",
-          borderTopColor: "rgba(255,255,255,0.6)",
+          border: dark ? "2px solid rgba(255,255,255,0.15)" : "2px solid rgba(15,23,42,0.12)",
+          borderTopColor: dark ? "rgba(255,255,255,0.6)" : "#002d72",
         }}
       />
     </div>
   );
 }
 
-function App() {
-  // Warm the Dataset landing grid shortly after boot (when the main thread is
-  // idle), so tab-switching to Dataset from any page renders from cache instead
-  // of fetching search + thumbnails on the click.
+// Keeps the <html> class that paints the dark routes' body in step with the
+// route. index.html sets it before the first paint on a hard load; this
+// follows in-app navigation, so overscroll and any gap below a page show the
+// page's own colour.
+function RouteSurface() {
+  const { pathname } = useLocation();
+  useLayoutEffect(() => {
+    document.documentElement.classList.toggle(DARK_ROUTE_CLASS, isDarkRoute(pathname));
+  }, [pathname]);
+  return null;
+}
+
+// A route that throws while rendering, or whose chunk fails to load (offline, or
+// a new build replaced the old files under an open tab), shows this page
+// instead of unmounting the whole app to a blank screen. It retries on every
+// navigation, including a link to the path it is already on (the location key
+// changes even when the path does not), so "Back to the workspace" still works
+// from an error page at "/".
+// "Try again" retries inside the app while offline, by navigating to the current
+// URL: that changes the location key, so the boundary resets and a failed chunk
+// is fetched again. A full reload would swap the open page for the browser's own
+// offline page when the network is down, so the reload is kept while online (it
+// also picks up a new build that replaced the files under an open tab). The
+// retry marks its location, so the error page that comes back after a failed
+// retry takes keyboard focus on its heading instead of dropping it to the page.
+function RouteErrorPage() {
+  const location = useLocation();
+  const navigate = useNavigate();
+  const retried = (location.state as { tryAgain?: boolean } | null)?.tryAgain === true;
   useEffect(() => {
-    const w = window as unknown as {
-      requestIdleCallback?: (cb: () => void) => number;
-      cancelIdleCallback?: (handle: number) => void;
-    };
-    const ric = w.requestIdleCallback;
-    const id = ric
-      ? ric(() => warmCuratedCache())
-      : window.setTimeout(warmCuratedCache, 1200);
-    return () => {
-      if (ric) w.cancelIdleCallback?.(id as number);
-      else window.clearTimeout(id as number);
-    };
+    if (!retried) return;
+    const heading = document.querySelector<HTMLElement>("main h1");
+    if (!heading) return;
+    if (!heading.hasAttribute("tabindex")) heading.setAttribute("tabindex", "-1");
+    heading.focus();
+  }, [retried]);
+  const tryAgain = () => {
+    if (navigator.onLine !== false) window.location.reload();
+    else {
+      const state = typeof location.state === "object" ? location.state : null;
+      navigate(location.pathname + location.search + location.hash, {
+        replace: true,
+        state: { ...state, tryAgain: true },
+      });
+    }
+  };
+  return (
+    <MessagePage
+      title="This page could not load"
+      alert
+      actions={[
+        { label: "Try again", onClick: tryAgain },
+        { label: "Back to the workspace", to: "/" },
+      ]}
+    >
+      Check your connection and try again.
+    </MessagePage>
+  );
+}
+
+function RouteErrorBoundary({ children }: { children: ReactNode }) {
+  useRetryFailedRoutesOnNavigation();
+  return (
+    <ErrorBoundary resetKey={useLocation().key} fallback={<RouteErrorPage />}>
+      {children}
+    </ErrorBoundary>
+  );
+}
+
+function ProtectedRoutes() {
+  const { isAuthenticated, loading } = useAuth();
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    const id = window.setTimeout(warmCuratedCache, 1200);
+    return () => window.clearTimeout(id);
+  }, [isAuthenticated]);
+  if (!isAuthenticated) return <div className="auth-route-pending" role="status" aria-busy={loading}>{loading ? "Restoring your session…" : "Sign in to continue to BodyMaps."}</div>;
+  return <Outlet />;
+}
+
+function AuthSurface() {
+  const { isAuthenticated, loading } = useAuth();
+  const { pathname } = useLocation();
+  const showcaseAccess = useShowcaseAccess(pathname, !isAuthenticated);
+  const publicPage = ["", "/upload", "/team", "/contact", "/dashboard", "/statistics", "/local-nifti", "/dicom", "/terms", "/privacy", "/reset-password", "/verify-email", "/signup", "/login"].includes(pathname.replace(/\/+$/, ""));
+  return <AuthModal standalone={!publicPage && showcaseAccess === false && !loading && !isAuthenticated} />;
+}
+
+function SessionProviders({ children }: { children: ReactNode }) {
+  const { user } = useAuth();
+  // An account change releases the previous account's local scan, annotations,
+  // viewer state and in-flight component callbacks before the next account mounts.
+  return <FileProvider key={user?.id ?? "signed-out"}><AnnotationProvider>{children}</AnnotationProvider></FileProvider>;
+}
+
+function App() {
+  // A chunk that 404s after a deploy: reload once so the tab picks up the new
+  // build by itself. If the reload does not fix it the route boundary shows.
+  useEffect(() => {
+    const onPreloadError = (event: Event) => reloadOnceForStaleChunk(event);
+    window.addEventListener("vite:preloadError", onPreloadError);
+    return () => window.removeEventListener("vite:preloadError", onPreloadError);
   }, []);
 
   return (
     <AuthProvider>
-      <FileProvider>
-        <AnnotationProvider>
+      <SessionProviders>
           <div className="App">
             <BrowserRouter basename={BASENAME}>
               <AnalyticsRouteTracker />
-              <ScrollToTopButton />
+              <ScrollToTop />
+              <RouteTitle />
+              <RouteSurface />
+              <RouteErrorBoundary>
               <Suspense fallback={<RouteFallback />}>
                 <Routes>
-                  <Route path="/" element={<LandingPage />} />
-                  <Route
-                    path="/home.html"
-                    element={<Navigate to="/" replace />}
-                  />
-                  <Route path="/dashboard" element={<Homepage />} />
-                  <Route path="/case/:caseId" element={<VisualizationPage />} />
-                  <Route path="/live/:roomId" element={<LiveRoomPage />} />
-                  <Route path="/live/challenge/:challengeId" element={<SoloChallengePage />} />
-                  <Route path="/learn/quiz/:packId" element={<QuizPracticePage />} />
-                  <Route path="/share/:shareId" element={<SharePatientCard />} />
-                  <Route
-                    path="/session/:sessionId"
-                    element={<VisualizationPage />}
-                  />
-                  {/* Local DICOM series picked on the Upload page (files held in memory). */}
-                  <Route path="/dicom" element={<VisualizationPage />} />
-                  {/* Local NIfTI picked on the Upload page (file held in memory). */}
-                  <Route path="/local-nifti" element={<VisualizationPage />} />
-                  <Route
-                    path="/reconstruction/:reconstructionId"
-                    element={<VisualizationPage />}
-                  />
-                  <Route path="/test" element={<RotatingHeartLoader />} />
-                  <Route path="/upload" element={<UploadPage />} />
-                  {/* Both sign in and sign up are the popup now. /login and
-                      /signup stay routable so old links don't 404. */}
-                  <Route path="/login" element={<Navigate to="/" replace />} />
-                  <Route path="/signup" element={<SignupRedirect />} />
-                  {/* Where the emailed reset link lands. Public by necessity —
-                      the person following it can't sign in. */}
-                  <Route path="/reset-password" element={<ResetPassword />} />
-                  {/* Where the emailed verification link lands. Public for the
-                      same reason. */}
-                  <Route path="/verify-email" element={<VerifyEmail />} />
-                  {/* Settings is a shell with a left nav; each section is its
-                      own URL so a link can point straight at one. */}
-                  <Route path="/account" element={<SettingsPage />}>
-                    <Route index element={<ProfileSettings />} />
-                    <Route path="plan" element={<PlanSettings />} />
-                    <Route path="history" element={<HistorySettings />} />
-                    <Route path="privacy" element={<PrivacySettings />} />
-                    {/* Admin-only. Both check the role themselves and the API
-                        refuses either way — the nav just doesn't offer them. */}
-                    <Route path="analytics" element={<AnalyticsSettings />} />
-                    <Route path="people" element={<PeopleSettings />} />
+                  <Route element={<DesignShell />}>
+                    <Route path="/" element={<UploadPage />} />
+                    <Route path="/upload" element={<UploadPage />} />
+                    <Route path="/team" element={<TeamPage />} />
+                    <Route path="/contact" element={<ContactPage />} />
+                    <Route path="/dashboard" element={<Homepage />} />
+                    <Route path="/statistics" element={<StatisticsPage />} />
                   </Route>
+                  <Route path="/dicom" element={<VisualizationPage />} />
+                  <Route path="/local-nifti" element={<VisualizationPage />} />
+                  <Route path="/case/:caseId" element={<ShowcaseCaseRoute><CaseRoute><VisualizationPage /></CaseRoute></ShowcaseCaseRoute>} />
+                  <Route element={<ProtectedRoutes />}>
+                    <Route element={<DesignShell />}>
+                      <Route path="/account" element={<SettingsPage />}>
+                        <Route index element={<ProfileSettings />} />
+                        <Route path="plan" element={<PlanSettings />} />
+                        <Route path="history" element={<HistorySettings />} />
+                        <Route path="privacy" element={<PrivacySettings />} />
+                        <Route path="diagnostics" element={<DiagnosticsSettings />} />
+                        <Route path="analytics" element={<AnalyticsSettings />} />
+                        <Route path="people" element={<PeopleSettings />} />
+                      </Route>
+                    </Route>
+                    <Route path="/session/:sessionId" element={<VisualizationPage />} />
+                    <Route path="/reconstruction/:reconstructionId" element={<VisualizationPage />} />
+                    <Route path="/live/:roomId" element={<LiveRoomPage />} />
+                    <Route path="/live/challenge/:challengeId" element={<SoloChallengePage />} />
+                    <Route path="/learn/quiz/:packId" element={<QuizPracticePage />} />
+                    <Route path="/share/:shareId" element={<SharePatientCard />} />
+                    <Route path="/compare" element={<ComparePage />} />
+                    <Route path="/compare-viewer" element={<CompareViewerPage />} />
+                  </Route>
+                  <Route path="/home.html" element={<Navigate to="/" replace />} />
+                  <Route path="/api" element={<Navigate to="/upload" replace />} />
+                  <Route path="/login" element={<SignupRedirect mode="signin" />} />
+                  <Route path="/signup" element={<SignupRedirect />} />
+                  <Route path="/reset-password" element={<ResetPassword />} />
+                  <Route path="/verify-email" element={<VerifyEmail />} />
                   <Route path="/terms" element={<LegalPage kind="terms" />} />
                   <Route path="/privacy" element={<LegalPage kind="privacy" />} />
-                  <Route
-                    path="/api"
-                    element={<Navigate to="/upload" replace />}
-                  />
-                  <Route path="/team" element={<TeamPage />} />
-                  <Route path="/compare" element={<ComparePage />} />
-                  <Route
-                    path="/compare-viewer"
-                    element={<CompareViewerPage />}
-                  />
+                  <Route path="*" element={<Navigate to="/" replace />} />
                 </Routes>
               </Suspense>
+              </RouteErrorBoundary>
+              {/* After the page, so it is the last stop in the tab order rather
+                  than the first (it only takes focus while it is showing). */}
+              <ScrollToTopButton />
               {/* Global auth popup, above all routes. Inside the router so it
                   can link to the legal pages. */}
-              <AuthModal />
+              <AuthSurface />
             </BrowserRouter>
           </div>
-        </AnnotationProvider>
-      </FileProvider>
+      </SessionProviders>
     </AuthProvider>
   );
 }

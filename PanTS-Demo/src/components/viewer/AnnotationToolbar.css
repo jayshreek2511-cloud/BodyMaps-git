@@ -52,41 +52,10 @@
    with CSS !important, which hides icons broadly instead of targeting
    just the affected ones. */
 
-.atb__tooltip {
-    position: absolute;
-    bottom: calc(100% + 10px);
-    left: 50%;
-    transform: translateX(-50%) translateY(4px);
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    min-width: 160px;
-    max-width: 220px;
-    padding: 8px 10px;
-    border-radius: 9px;
-    background: #16181d;
-    border: 1px solid rgba(255, 255, 255, 0.09);
-    box-shadow: 0 10px 26px rgba(0, 0, 0, 0.5);
-    opacity: 0;
-    pointer-events: none;
-    transition: opacity 0.12s, transform 0.12s;
-    z-index: 60;
-}
-
-.atb__tooltip strong {
-    font-size: 12px;
-    color: #fff;
-}
-
-.atb__tooltip span:last-child {
-    font-size: 11px;
-    line-height: 1.4;
-    color: rgba(255, 255, 255, 0.6);
-}
-
-.atb__btn:hover .atb__tooltip {
-    opacity: 1;
-    transform: translateX(-50%) translateY(0);
+.atb__btn:focus-visible {
+    outline: 2px solid rgba(255, 255, 255, 0.7);
+    outline-offset: 1px;
+    background: rgba(255, 255, 255, 0.1);
 }
 
 
@@ -279,35 +248,30 @@
 .atb-shell {
     position: fixed;
     top: var(--vp-topbar-h, 0px);
-    /* Centered floating popout rather than a full-width docked strip —
-       the shell shrinks to fit its widest row (the icon ribbon) and sits
-       horizontally centered over the viewer. */
-    left: 50%;
-    right: auto;
-    transform: translateX(-50%);
-    width: max-content;
-    max-width: calc(100vw - 40px);
+    left: 0;
+    right: 0;
+    transform: translateY(-6px);
+    width: 100%;
+    max-width: none;
     z-index: 50;
     display: flex;
     flex-direction: column;
-    align-items: center;
+    align-items: stretch;
     pointer-events: none;
-    /* Gradual open/close — the ribbon stays mounted and only toggles the
-       is-open/is-closed class below. clip-path is what actually produces
-       centered popout's open/close fade. */
+    /* Gradual open/close keeps the dock from jumping over the viewer. */
     transition: opacity 0.32s cubic-bezier(0.22, 1, 0.36, 1),
         transform 0.32s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .atb-shell.is-open {
     opacity: 1;
-    transform: translateX(-50%) translateY(0);
+    transform: translateY(0);
 }
 
 .atb-shell.is-closed {
     opacity: 0;
     pointer-events: none;
-    transform: translateX(-50%) translateY(-6px);
+    transform: translateY(-6px);
 }
 
 .atb-shell.is-open>* {
@@ -318,16 +282,9 @@
    padding/margin and guarantee the ribbon (in either state) never sits
    over the canvas. Update both values together if button sizing changes. */
 :root {
-    /* Matches .vp-iconbtn (main toolbar's chrome buttons) at 38px square,
-       so this ribbon reads as the same toolbar language continued on a
-       second row. Value = actual rendered height (6px top + 6px bottom
-       padding + 36px button + 1px bottom border = 49px), not a rounded
-       guess — this is the ribbon's only promise to the CT viewport about
-       how much space to reserve above it (see
-       `margin-top: var(--atb-ribbon-h, 42px)` on .vp-stage in
-       VisualizationPage.css). Keep in sync with the padding/button-size
-       rules in .atb--horizontal below if either changes. */
-    --atb-ribbon-h: 49px;
+    /* Fallback includes the 36px controls, row padding and border, and
+       outer inset. The dock observer supplies its actual rendered height. */
+    --atb-ribbon-h: 62px;
     /* The contextual options strip reserves this height at all times
        while the ribbon is open, so opening/closing a tool's options never
        resizes the viewer (same idea as Word/Docs' stable second-row
@@ -335,74 +292,52 @@
        .atb-corner-panel__body can overflow onto the viewer rather than
        growing this value. */
     --atb-panel-h: 34px;
-    /* Matches SegmentsPopup's POPUP_WIDTH (320px); the panel sits flush
-       against the viewport edge like AISidebar, so no extra margin. */
-    --atb-segpanel-w: 320px;
 }
 
-/* Horizontal ribbon — a small centered popout that hugs its icon buttons
-   (38px buttons, tight gap) rather than stretching full-width.
-   `position: relative` is needed so `.atb--horizontal__pointer` (the
-   up-arrow connecting this ribbon back to the pencil button, added below)
-   can be absolutely positioned against this box rather than the page. */
+/* Docked annotation toolbar: stable width and left alignment keep the
+   structure picker in one place as the available controls change. */
 .atb--horizontal {
     position: relative;
     flex-direction: row;
     align-items: center;
     justify-content: center;
     gap: 8px;
-    padding: 6px 16px;
-    border-radius: 12px;
-    /* Brightened from 0.28 -> 0.55 opacity and thickened from 1px -> 1.5px
-       so the ribbon's blue outline reads clearly against the CT viewer,
-       instead of nearly disappearing at a glance (it should read as
-       obviously the same "open" accent color as SegmentsPopup's edge). */
-    border: 1.5px solid rgba(104, 172, 229, 0.55);
-    width: auto;
+    padding: 6px 10px;
+    border-radius: 0;
+    border: 0;
+    width: 100%;
     height: auto;
-    min-height: var(--atb-ribbon-h);
-    max-width: calc(100vw - 40px);
+    min-height: 62px;
+    max-width: none;
     box-sizing: border-box;
-    box-shadow: 0 18px 44px -20px rgba(0, 0, 0, 0.75), 0 1px 0 rgba(104, 172, 229, 0.22) inset;
-    overflow-x: auto;
-    overflow-y: visible;
+    background: transparent;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    box-shadow: none;
+    overflow: visible;
 }
 
-/* Pointer connecting the ribbon back to the Brush icon it visually sits
-   above — a plain solid-blue up chevron rather than FlyoutPrimitives'
-   dark rotated-square connector, since that square reads as a near-black
-   diamond sitting on the ribbon's now-brighter blue outline.
-   `position: fixed` (not `absolute` off the ribbon) is deliberate: this
-   element is rendered as a SIBLING of .atb--horizontal, not a child of
-   it, because that box mixes overflow-x:auto with overflow-y:visible,
-   which per spec silently upgrades the visible axis to auto too — the
-   same footgun already called out on .atb-corner-panel__body above —
-   and would invisibly clip anything positioned outside its own bounds.
-   `left`/`top` are set inline per-render in viewport coordinates from
-   the Brush button's and ribbon's measured positions (see the
-   pointer-tracking effect in AnnotationToolbar.tsx). */
-.atb--horizontal__pointer {
-    position: fixed;
-    /* Anchored by its OWN top edge (not bottom) since `top` above is now
-       measured from the pencil button's bottom edge downward — the
-       chevron should start right where the button ends, not float with a
-       gap above it. */
-    transform: translateX(-50%);
-    color: #3499ff;
-    pointer-events: none;
-    /* Was z-index 51. `top` is computed as the pencil button's OWN bottom
-       edge + 2px — but .vp-topbar (the main toolbar the button lives in)
-       has 12px of bottom padding beyond the button itself, so that
-       position sits well inside the topbar's still-painted box, not
-       below it. .vp-topbar sets z-index: 55 (see its own comment: "Above
-       .atb-shell's z-index (50) so this bar's downward-pointing tool
-       tooltips render on top of the annotation ribbon"), which put the
-       topbar's own semi-opaque, blurred background ON TOP of this
-       chevron — completely hiding it, even though its computed
-       left/top were correct. Bumping this above the topbar's z-index
-       (55) fixes the actual visibility bug. */
-    z-index: 56;
+.atb-main-row {
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 12px;
+    width: max-content;
+    max-width: calc(100vw - 20px);
+    min-width: 0;
+    box-sizing: border-box;
+    padding: 6px 10px;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    border-radius: 12px;
+    background: rgba(25, 27, 31, 0.96);
+    box-shadow: 0 3px 12px rgba(0, 0, 0, 0.2);
 }
+.atb-controls { display: flex; align-items: center; flex: 0 1 auto; width: max-content; max-width: calc(100vw - 100px); min-width: 0; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; color-scheme: dark; }
+.atb-controls::-webkit-scrollbar { display: none; }
+.atb-primary-controls { display: flex; align-items: center; gap: 10px; flex: 0 0 auto; }
+.atb-controls :focus-visible { outline-offset: -3px; }
+.atb-context-slot { position: static; display: flex; flex: 0 0 auto; min-width: 0; }
 
 /* Sized and colored to match .vp-topbar .vp-tool (main toolbar's icon
    buttons): 36px square, 10px radius, visible resting background/border,
@@ -450,19 +385,44 @@
     cursor: not-allowed;
 }
 
-/* Ribbon sits above the panel, so tooltips open downward. Kept for any
-   caller still using the left-opening variant. */
-.atb__tooltip--left {
-    bottom: calc(100% + 10px);
-    top: auto;
-    left: 50%;
-    right: auto;
-    transform: translateX(-50%) translateY(4px);
+/* ...except the Stop control for an AI run that is already in flight. Every
+   other ribbon control is disabled for the duration of the run, so this one
+   has to look — and be — the live way out. */
+.atb--disabled .atb__btn--ai-cancel.is-stop {
+    color: #ffffff;
+    background: rgba(255, 255, 255, 0.12);
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.28);
+    cursor: pointer;
 }
 
-.atb--horizontal .atb__btn:hover .atb__tooltip--left {
-    opacity: 1;
-    transform: translateX(-50%) translateY(0);
+.atb--disabled .atb__btn--ai-cancel.is-stop:hover {
+    background: rgba(255, 255, 255, 0.24);
+}
+
+.atb-save-status {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    flex: 0 0 auto;
+    color: rgba(255, 255, 255, 0.62);
+    font-size: 12px;
+    white-space: nowrap;
+}
+
+.atb-save-status--error {
+    color: #ffaaaa;
+}
+
+.atb-save-status__retry {
+    appearance: none;
+    border: 0;
+    padding: 0;
+    color: inherit;
+    background: none;
+    font: inherit;
+    font-weight: 650;
+    text-decoration: underline;
+    cursor: pointer;
 }
 
 /* Contextual options panel — opens when a tool is selected. A full-width
@@ -618,25 +578,6 @@
     flex-shrink: 0;
 }
 
-.atb-flyout__hint {
-    font-size: 11px;
-    line-height: 1.4;
-    color: rgba(255, 255, 255, 0.5);
-    display: flex;
-    align-items: center;
-    gap: 5px;
-    flex-wrap: wrap;
-}
-
-.atb-flyout__hint-dot {
-    display: inline-block;
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    background: #000000;
-    box-shadow: 0 0 0 2px rgba(0, 0, 0, 0.35);
-}
-
 .vp-livewire-close-pulse {
     animation: vp-livewire-pulse 0.9s ease-in-out infinite;
     transform-origin: center;
@@ -647,12 +588,12 @@
     0%,
     100% {
         opacity: 0.55;
-        r: 12;
+        r: 12px;
     }
 
     50% {
         opacity: 0.15;
-        r: 16;
+        r: 16px;
     }
 }
 
@@ -791,3 +732,205 @@
     border-color: #013a91;
 }
 
+/* ============================================================================
+   Level 1 — state-machine chrome.
+
+   The ribbon no longer shows a fixed icon list: which controls exist at all is
+   decided by annotationToolbarState.ts, so labeled buttons (AI segment / AI
+   refine / Draw / Save / Finish editing) and the structure picker share
+   the row with the original icon buttons. Everything here matches
+   `.atb--horizontal .atb__btn`'s 36px height / 10px radius metrics so the live
+   --atb-ribbon-h measurement (and the space the viewer reserves for it) stays
+   accurate.
+   ============================================================================ */
+
+.atb__btn-wrap {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+}
+
+.atb__label-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 36px;
+    padding: 0 13px;
+    border-radius: 10px;
+    background: var(--vp-panel, rgba(255, 255, 255, 0.06));
+    border: 1px solid var(--vp-border, rgba(255, 255, 255, 0.09));
+    color: var(--vp-text, rgba(255, 255, 255, 0.85));
+    font-family: inherit;
+    font-size: 12.5px;
+    font-weight: 700;
+    line-height: 1.4;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background 0.2s ease, border-color 0.2s ease, color 0.2s ease;
+}
+
+.atb__label-btn:hover:not(:disabled) {
+    background: var(--vp-hover, rgba(255, 255, 255, 0.1));
+    border-color: var(--vp-border-strong, rgba(255, 255, 255, 0.18));
+}
+
+.atb__label-btn:focus-visible {
+    outline: 2px solid rgba(255, 255, 255, 0.7);
+    outline-offset: 1px;
+}
+
+.atb__label-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+}
+
+/* "✦ AI segment" — the primary action of the
+   no-segmentation-yet state, so it's the only filled button on the ribbon
+   besides an armed tool. */
+.atb__label-btn--primary {
+    background: #002d72;
+    border-color: #002d72;
+    color: #ffffff;
+}
+
+.atb__label-btn--primary:hover:not(:disabled) {
+    background: #013a91;
+    border-color: #013a91;
+}
+
+.atb__label-btn.is-active {
+    background: #ffffff;
+    border-color: #ffffff;
+    color: #08090b;
+}
+
+.atb__label-btn.is-active:hover:not(:disabled) {
+    background: #e6e6e6;
+    border-color: #e6e6e6;
+    color: #08090b;
+}
+
+.atb__divider {
+    flex: 0 0 auto;
+    width: 1px;
+    height: 22px;
+    margin: 0 2px;
+    background: rgba(255, 255, 255, 0.14);
+}
+
+/* ---- Polarity: Add / Remove (AI tools only) ---- */
+.atb-polarity {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    height: 36px;
+    padding: 3px;
+    border-radius: 10px;
+    background: rgba(0, 0, 0, 0.22);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+}
+
+.atb-polarity__btn {
+    height: 28px;
+    padding: 0 11px;
+    border: none;
+    border-radius: 7px;
+    background: transparent;
+    color: rgba(255, 255, 255, 0.7);
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 700;
+    cursor: pointer;
+    transition: background 0.18s ease, color 0.18s ease;
+}
+
+.atb-polarity__btn:hover {
+    background: rgba(255, 255, 255, 0.08);
+    color: #ffffff;
+}
+
+.atb-polarity__btn.is-active {
+    background: #ffffff;
+    color: #08090b;
+}
+
+/* ---- Flyout rows (AI segment + Edit flyouts) ---- */
+.atb-menu-section {
+    padding: 2px 2px 0;
+    font-family: "JetBrains Mono", ui-monospace, monospace;
+    font-size: 10px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: rgba(255, 255, 255, 0.5);
+}
+
+.atb-flyout__col--menu {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.atb-flyout__section--tight {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.atb-tool-row {
+    position: relative;
+    display: flex;
+    align-items: stretch;
+}
+
+/* Compact named tools keep the scan menus easy to scan. */
+.atb-menu-row--stacked {
+    flex: 1;
+    flex-direction: column;
+    align-items: flex-start;
+    justify-content: flex-start;
+    gap: 2px;
+    padding: 7px 32px 7px 10px;
+    white-space: normal;
+}
+
+.atb-tool-row__pin {
+    position: absolute;
+    top: 50%;
+    right: 4px;
+    transform: translateY(-50%);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 30px;
+    height: 30px;
+    padding: 0;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: rgba(255, 255, 255, 0.45);
+    cursor: pointer;
+    transition: background 0.15s ease, color 0.15s ease;
+}
+
+.atb-tool-row__pin:hover,
+.atb-tool-row__pin.is-pinned {
+    background: rgba(255, 255, 255, 0.12);
+    color: #ffffff;
+}
+
+/* Disabled ribbon controls (no volume loaded, or an inference in flight) keep
+   the same treatment the icon buttons already get. */
+.atb--disabled .atb__label-btn,
+.atb--disabled .atb-polarity__btn {
+    opacity: 1;
+    color: rgba(255, 255, 255, 0.42);
+    cursor: not-allowed;
+}
+
+/* Active buttons shouldn't become white-on-white when disabled */
+.atb--disabled .atb__label-btn.is-active,
+.atb--disabled .atb-polarity__btn.is-active {
+    background: rgba(255, 255, 255, 0.4);
+    border-color: transparent;
+    color: rgba(8, 9, 11, 0.6);
+}

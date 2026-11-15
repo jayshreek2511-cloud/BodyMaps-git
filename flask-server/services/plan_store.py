@@ -23,7 +23,7 @@ are on are applied for real.
 """
 
 import uuid
-from datetime import timedelta
+from datetime import timedelta, timezone
 
 from sqlalchemy import select
 
@@ -46,9 +46,10 @@ PLAN_LIMITS: dict[str, dict] = {
     "free": {
         "daily_scans": 1,
         "concurrent_scans": 1,
-        # Model ids the plan may run. LesionSegmenter is the free model; "None"
-        # (view-only) never reaches the server, so it isn't listed.
-        "models": ["LesionSegmenter"],
+        # Model ids the plan may run. LesionSegmenter and SuPreM are the free models
+        # ("Free-user" in the model sheet); "None" (view-only) never reaches the server,
+        # so it isn't listed.
+        "models": ["LesionSegmenter", "SuPreM"],
         "postprocessing": False,
         "daily_ai_messages": 10,
         "create_reports": False,
@@ -206,6 +207,21 @@ def _count_in_flight(s, user_id: str) -> int:
         )
     ).scalars()))
 
+def reap_orphaned_usage_events() -> int:
+    """Fail any in-flight usage events when the server reboots."""
+    from datetime import datetime, timezone
+    now = datetime.now(timezone.utc)
+    with session_scope() as s:
+        stmt = select(UsageEvent).where(
+            UsageEvent.kind == KIND_INFERENCE,
+            UsageEvent.finished_at.is_(None)
+        )
+        orphans = s.execute(stmt).scalars().all()
+        for ev in orphans:
+            ev.finished_at = now
+            ev.success = False
+        return len(orphans)
+
 
 def _resets_at(s, user_id: str, kind: str) -> str | None:
     """When the oldest event in the window ages out — i.e. when the next unit of
@@ -217,7 +233,8 @@ def _resets_at(s, user_id: str, kind: str) -> str | None:
             UsageEvent.created_at >= _window_start(),
         ).order_by(UsageEvent.created_at.asc()).limit(1)
     ).scalar_one_or_none()
-    return (oldest + WINDOW).isoformat() if oldest else None
+    # created_at is a naive UTC column; say so, or a browser reads the string as local time.
+    return (oldest + WINDOW).replace(tzinfo=timezone.utc).isoformat() if oldest else None
 
 
 # ---- checks ----------------------------------------------------------------
@@ -344,6 +361,24 @@ def finish_inference(session_id: str) -> None:
         ).scalar_one_or_none()
         if event is not None and event.finished_at is None:
             event.finished_at = utcnow()
+
+
+def reap_orphaned_usage() -> int:
+    """Close every inference usage row still open; returns the count. Run once
+    at boot, next to job_store.reap_orphaned_jobs and on the same assumption:
+    inference runs inside the web process, so no run survives a restart. Without
+    this, a run killed mid-flight kept its concurrency slot forever and a Free
+    account (one scan at a time) could never scan again."""
+    now = utcnow()
+    with session_scope() as s:
+        orphans = s.execute(
+            select(UsageEvent).where(
+                UsageEvent.kind == KIND_INFERENCE, UsageEvent.finished_at.is_(None)
+            )
+        ).scalars().all()
+        for event in orphans:
+            event.finished_at = now
+        return len(orphans)
 
 
 def record_ai_message(user_id: str) -> None:

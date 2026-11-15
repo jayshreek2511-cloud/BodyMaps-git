@@ -1,19 +1,58 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
+import { IconCamera, IconUpload } from "@tabler/icons-react";
 import { useNavigate } from "react-router-dom";
 import { useAuth } from "../../contexts/authContext";
 import { ACCOUNT_TYPES, accountTypeLabel, type AccountType } from "../../helpers/accountProfile";
 import { track } from "../../helpers/analytics";
+import { avatarMaxBytes, avatarSizeLabel } from "../../helpers/deploymentCapabilities";
+import { nameInitial } from "../../liveRooms/composerHelpers";
 import { useSettings } from "./context";
 
-// Profile: who you are, one preference, and the way out.
-//
-// The name is a live field rather than an Add/Save/Cancel dance — Claude puts a
-// plain text input in the row and commits on blur, which is three interactions
-// fewer for the same result.
-//
-// The account type used to be a required signup step with four descriptive
-// cards. It's an optional select here: it still gates nothing, it's just
-// reported on. It lives on the account, so it follows the user between browsers.
+// Annotator access: approved people can save corrections to a dataset scan for everyone. A code from the
+// team redeems the role on the server; the row then just says so.
+const AnnotatorAccessRow: React.FC = () => {
+	const { user, redeemAnnotatorInvite } = useAuth();
+	const [code, setCode] = useState("");
+	const [busy, setBusy] = useState(false);
+	const [message, setMessage] = useState<{ text: string; ok: boolean } | null>(null);
+	const roles = user?.roles ?? [];
+	const approved = roles.includes("annotator") || roles.includes("annotation_manager");
+	const redeem = async () => {
+		if (!code.trim() || busy) return;
+		setBusy(true);
+		setMessage(null);
+		try {
+			await redeemAnnotatorInvite(code.trim());
+			setCode("");
+			setMessage({ text: "Annotator access added.", ok: true });
+		} catch (error) {
+			setMessage({ text: error instanceof Error ? error.message : "Couldn't redeem that code.", ok: false });
+		} finally {
+			setBusy(false);
+		}
+	};
+	if (approved) {
+		return (
+			<div className="set-row" data-testid="annotator-access">
+				<span className="set-row-label">Annotator access<span className="set-row-note">You can save corrections to a dataset scan for everyone with Save to JHU server.</span></span>
+			</div>
+		);
+	}
+	return (
+		<div className="set-row" data-testid="annotator-access">
+			<label className="set-row-label" htmlFor="set-annotator-code">Invitation code<span className="set-row-note">Have a one-time code from the team? It lets you save corrections to dataset scans for everyone.</span></label>
+			<div className="set-picture-actions">
+				<input id="set-annotator-code" className="set-input" value={code} maxLength={256} autoComplete="off" disabled={busy}
+					onChange={(event) => setCode(event.target.value)}
+					onKeyDown={(event) => { if (event.nativeEvent.isComposing || event.keyCode === 229) return; if (event.key === "Enter") { event.preventDefault(); void redeem(); } }} />
+				<button className="set-btn" type="button" disabled={!code.trim() || busy} onClick={() => void redeem()}>{busy ? "Checking…" : "Redeem"}</button>
+			</div>
+			{message && <p role="status" className={message.ok ? "set-row-note" : "set-row-note set-row-note--error"}>{message.text}</p>}
+		</div>
+	);
+};
+
+// Name and picture save together; researcher fields retain their existing server-backed controls.
 // Commit-on-blur text row, same interaction pattern as the name field: the
 // draft belongs to the input while it's being edited, the account value is
 // authoritative otherwise, and nothing fires unless the value changed.
@@ -27,10 +66,15 @@ const ProfileFieldRow: React.FC<{
 }> = ({ id, label, note, value, maxLength, onCommit }) => {
 	const committed = value ?? "";
 	const [draft, setDraft] = useState(committed);
+	// A save that lands while the person is typing again must not put the older
+	// value back over what they are typing; the draft is only reset from the
+	// account when the field is not being edited.
+	const editing = useRef(false);
 	useEffect(() => {
-		setDraft(committed);
+		if (!editing.current) setDraft(committed);
 	}, [committed]);
 	const commit = () => {
+		editing.current = false;
 		const next = draft.trim();
 		if (next === committed) return;
 		onCommit(next);
@@ -47,8 +91,11 @@ const ProfileFieldRow: React.FC<{
 				value={draft}
 				maxLength={maxLength}
 				onChange={(e) => setDraft(e.target.value)}
+				onFocus={() => { editing.current = true; }}
 				onBlur={commit}
 				onKeyDown={(e) => {
+					// Enter or Escape during IME composition belongs to the composition.
+					if (e.nativeEvent.isComposing || e.keyCode === 229) return;
 					if (e.key === "Enter") e.currentTarget.blur();
 					if (e.key === "Escape") setDraft(committed);
 				}}
@@ -60,63 +107,114 @@ const ProfileFieldRow: React.FC<{
 const ProfileSettings: React.FC = () => {
 	const navigate = useNavigate();
 	const {
-		user, updateName, updateAccountProfile, updatePreferences, signOut,
+		user, updateName, updateAvatar, updateAccountProfile, updatePreferences, signOut,
 		sendVerification,
 	} = useAuth();
-	const { run, notify } = useSettings();
+	const { run, notify, fail, busy } = useSettings();
+
+	// Only a second Resend is ignored, not a click that lands while a field is
+	// saving: pressing Resend straight after typing blurs the field first, which
+	// starts that save before the click arrives. `run` queues the send behind it.
+	const sendingRef = useRef(false);
+	const [sending, setSending] = useState(false);
+
+	// Resend is removed once the account reads as verified, whether the server
+	// said "already verified" or another tab verified the address. If it held
+	// keyboard focus when that happened, focus moves to the email value instead
+	// of falling to the page, which would send a screen reader back to the top.
+	// Focus is tracked on the button itself. Only a blur of the whole window (the
+	// tab going to the background) keeps the mark, since focus returns with the
+	// tab; any other blur, including a click on blank page, clears it.
+	const resendHadFocus = useRef(false);
+	const emailValueRef = useRef<HTMLSpanElement>(null);
+	const emailVerified = user?.emailVerified;
+	useEffect(() => {
+		if (!emailVerified || !resendHadFocus.current) return;
+		resendHadFocus.current = false;
+		const active = document.activeElement;
+		if (!active || active === document.body) emailValueRef.current?.focus();
+	}, [emailVerified]);
+
+	// The Role select shows the pick the moment it is made, not when the save
+	// returns; null means "follow the account". Without it the control snaps
+	// back to the old value until the response lands, and keyboard stepping
+	// restarts from there on every press.
+	const [roleDraft, setRoleDraft] = useState<string | null>(null);
 
 	// What the server currently holds. A name derived from the email isn't a
 	// value the user chose, so it shows as a placeholder rather than text they'd
 	// have to delete before typing their own.
 	const committed = user?.hasCustomName ? user.name : "";
 
-	// Seeded from the account, then owned by the field while it's being edited.
 	const [draft, setDraft] = useState(committed);
+	const [picture, setPicture] = useState<File | null | undefined>(undefined);
+	const [preview, setPreview] = useState<string | null>(null);
+	const pickerRef = useRef<HTMLInputElement>(null);
+	useEffect(() => { setDraft(committed); }, [committed]);
 	useEffect(() => {
-		setDraft(committed);
-	}, [committed]);
+		if (!picture) { setPreview(null); return; }
+		const url = URL.createObjectURL(picture);
+		setPreview(url);
+		return () => URL.revokeObjectURL(url);
+	}, [picture]);
 
 	if (!user) return null;
-
-	// Commit on blur (and on Enter). No-op when nothing changed, so tabbing
-	// through the form doesn't fire a request per field.
-	const commitName = () => {
-		const next = draft.trim();
-		if (next === committed) return;
-		run(async () => {
-			await updateName(next);
-			notify(next ? "Your name has been updated." : "Your name has been cleared.");
-		});
+	const avatar = picture === null ? null : preview || user.avatarUrl;
+	const dirty = draft.trim() !== committed || picture !== undefined;
+	const saveProfile = () => {
+		if (!dirty || busy) return;
+		void run(async () => {
+			if (picture !== undefined) await updateAvatar(picture, draft.trim());
+			else await updateName(draft.trim());
+			setPicture(undefined);
+			notify("Your profile has been updated.");
+		}, "profile");
+	};
+	const selectPicture = (event: React.ChangeEvent<HTMLInputElement>) => {
+		const file = event.currentTarget.files?.[0];
+		event.currentTarget.value = "";
+		if (!file) return;
+		if (!["image/jpeg", "image/png", "image/webp"].includes(file.type)) {
+			fail("Choose a PNG, JPG or WebP image."); return;
+		}
+		if (file.size > avatarMaxBytes()) { fail(`Choose an image up to ${avatarSizeLabel()}.`); return; }
+		setPicture(file);
+		fail("");
 	};
 
 	return (
 		<>
+			<div className="set-profile-card">
+				<input ref={pickerRef} type="file" accept="image/png,image/jpeg,image/webp" onChange={selectPicture} className="set-file-input" aria-label="Choose profile picture" disabled={busy} />
+				<div className="set-profile-hero">
+					<button className="set-picture-button" type="button" title="Change profile picture" aria-label="Change profile picture" onClick={() => pickerRef.current?.click()} disabled={busy}>
+						<span className="set-picture">{avatar ? <img src={avatar} alt="Profile picture preview" /> : nameInitial(draft || user.name || user.email)}</span>
+						<span className="set-picture-camera"><IconCamera size={16} aria-hidden="true" /></span>
+					</button>
+					<div><h2 className="set-heading">Profile</h2><p className="set-profile-name">{draft.trim() || user.name}</p><p className="set-profile-note">Your name and picture appear across BodyMaps.</p></div>
+				</div>
+				<div className="set-profile-fields">
+					<div className="set-row">
+						<span className="set-row-label">Profile picture<span className="set-row-note">PNG, JPG or WebP, up to {avatarSizeLabel()}. Saved to your account.</span></span>
+						<div className="set-picture-actions">
+							<button className="set-btn" type="button" disabled={busy} onClick={() => pickerRef.current?.click()}><IconUpload size={16} aria-hidden="true" />Upload picture</button>
+							{avatar && <button className="set-btn set-btn--quiet" type="button" disabled={busy} onClick={() => setPicture(user.avatarUrl ? null : undefined)}>Remove</button>}
+						</div>
+					</div>
+					<div className="set-row">
+						<label className="set-row-label" htmlFor="set-name">Name</label>
+						<input id="set-name" className="set-input" value={draft} maxLength={120} placeholder={user.hasCustomName ? "" : user.name} disabled={busy}
+							onChange={(event) => setDraft(event.target.value)}
+							onKeyDown={(event) => { if (event.nativeEvent.isComposing || event.keyCode === 229) return; if (event.key === "Enter") { event.preventDefault(); saveProfile(); } if (event.key === "Escape") setDraft(committed); }} />
+					</div>
+				</div>
+				<AnnotatorAccessRow />
+				<div className="set-profile-save">
+					<button className="set-btn" type="button" disabled={!dirty || busy} onClick={() => { setDraft(committed); setPicture(undefined); fail(""); }}>Discard</button>
+					<button className="set-btn set-btn--primary" type="button" disabled={!dirty || busy} onClick={saveProfile}>{busy ? "Saving…" : "Save changes"}</button>
+				</div>
+			</div>
 			<div className="set-group">
-				<h2 className="set-heading">Profile</h2>
-
-				<div className="set-row">
-					<span className="set-row-label">Avatar</span>
-					<span className="set-avatar">
-						{(user.name || user.email).charAt(0).toUpperCase()}
-					</span>
-				</div>
-
-				<div className="set-row">
-					<label className="set-row-label" htmlFor="set-name">Name</label>
-					<input
-						id="set-name"
-						className="set-input"
-						value={draft}
-						maxLength={120}
-						placeholder={user.hasCustomName ? "" : user.name}
-						onChange={(e) => setDraft(e.target.value)}
-						onBlur={commitName}
-						onKeyDown={(e) => {
-							if (e.key === "Enter") e.currentTarget.blur();
-							if (e.key === "Escape") setDraft(committed);
-						}}
-					/>
-				</div>
 
 				<div className="set-row">
 					<span className="set-row-label">
@@ -124,26 +222,44 @@ const ProfileSettings: React.FC = () => {
 						<span className="set-row-note">
 							{user.emailVerified
 								? "Verified."
-								: "Not verified — check your inbox, or resend the link."}
+								: "Not verified. Check your inbox, or resend the link."}
 						</span>
 					</span>
-					<span className="set-row-value">{user.email}</span>
+					<span className="set-row-value" ref={emailValueRef} tabIndex={-1}>{user.email}</span>
 					{!user.emailVerified && (
 						<button
 							type="button"
 							className="set-btn"
-							onClick={() =>
+							// Not disabled: that would drop keyboard focus from a
+							// person who just pressed Enter on it. A second press
+							// while one send is in flight is ignored instead.
+							aria-disabled={sending || undefined}
+							onFocus={() => { resendHadFocus.current = true; }}
+							onBlur={(e) => { if (e.relatedTarget || document.hasFocus()) resendHadFocus.current = false; }}
+							onClick={() => {
+								if (sendingRef.current) return;
+								sendingRef.current = true;
+								setSending(true);
 								run(async () => {
-									const r = await sendVerification();
-									notify(
-										r.alreadyVerified
-											? "Your email is already verified."
-											: r.sent
-												? "Verification email sent. Check your inbox."
-												: "Couldn't send the email. Try again in a minute."
-									);
-								})
-							}
+									try {
+										const r = await sendVerification();
+										// A send that failed is an error, not a confirmation: the
+										// error banner stays up, the notice one clears itself.
+										if (!r.sent && !r.alreadyVerified) {
+											fail("Couldn't send the email. Try again in a minute.");
+											return;
+										}
+										notify(
+											r.alreadyVerified
+												? "Your email is already verified."
+												: "Verification email sent. Check your inbox."
+										);
+									} finally {
+										sendingRef.current = false;
+										setSending(false);
+									}
+								});
+							}}
 						>
 							Resend
 						</button>
@@ -158,18 +274,26 @@ const ProfileSettings: React.FC = () => {
 					<select
 						id="set-role"
 						className="set-select"
-						value={user.profile.accountType ?? ""}
+						value={roleDraft ?? user.profile.accountType ?? ""}
 						onChange={(e) => {
-							const accountType = (e.target.value || null) as AccountType | null;
+							const picked = e.target.value;
+							const accountType = (picked || null) as AccountType | null;
+							setRoleDraft(picked);
 							run(async () => {
-								track("account_set_account_type");
-								await updateAccountProfile({ accountType });
-								notify(
-									accountType
-										? `Your role is set to ${accountTypeLabel(accountType)}.`
-										: "Your role has been cleared."
-								);
-							});
+								try {
+									track("account_set_account_type");
+									await updateAccountProfile({ accountType });
+									notify(
+										accountType
+											? `Your role is set to ${accountTypeLabel(accountType)}.`
+											: "Your role has been cleared."
+									);
+								} finally {
+									// Back to the account's value once this save is over,
+									// unless a later pick has already replaced it.
+									setRoleDraft((now) => (now === picked ? null : now));
+								}
+							}, "account-type");
 						}}
 					>
 						<option value="">Not set</option>
@@ -193,7 +317,7 @@ const ProfileSettings: React.FC = () => {
 						run(async () => {
 							await updateAccountProfile({ organization: next || null });
 							notify(next ? "Your organization has been saved." : "Your organization has been cleared.");
-						})
+						}, "organization")
 					}
 				/>
 
@@ -206,7 +330,7 @@ const ProfileSettings: React.FC = () => {
 						run(async () => {
 							await updateAccountProfile({ occupation: next || null });
 							notify(next ? "Your occupation has been saved." : "Your occupation has been cleared.");
-						})
+						}, "occupation")
 					}
 				/>
 
@@ -220,7 +344,7 @@ const ProfileSettings: React.FC = () => {
 						run(async () => {
 							await updateAccountProfile({ roleDescription: next || null });
 							notify(next ? "Saved." : "Cleared.");
-						})
+						}, "role-description")
 					}
 				/>
 			</div>
@@ -253,7 +377,8 @@ const ProfileSettings: React.FC = () => {
 					<button
 						type="button"
 						className="set-btn"
-						onClick={() => { signOut(); navigate("/"); }}
+						disabled={busy}
+						onClick={() => void run(async () => { await signOut(); navigate("/"); })}
 					>
 						Sign out
 					</button>

@@ -1,6 +1,7 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { AuthProvider } from "../contexts/authContext";
 
 // The dual viewer pulls the Cornerstone WebGL stack, which can't run under jsdom — mock
 // the isolated setup helper so we can verify the page mounts + lays out two panes.
@@ -42,7 +43,7 @@ beforeEach(() => {
 		setFocusedViewport: vi.fn(),
 		setReferenceLines: vi.fn(),
 		flipFocused: vi.fn(),
-		rotateFocused90: vi.fn(),
+		flipFocusedVertical: vi.fn(),
 		startCine: vi.fn(() => true),
 		stopCine: vi.fn(),
 		setActiveMeasurementTool: vi.fn(),
@@ -59,13 +60,16 @@ beforeEach(() => {
 });
 afterEach(() => vi.clearAllMocks());
 
+// Rendered inside the auth context, as in the app, where the page sits behind sign-in.
 const renderAt = (path: string) =>
 	render(
-		<MemoryRouter initialEntries={[path]}>
-			<Routes>
-				<Route path="/compare-viewer" element={<CompareViewerPage />} />
-			</Routes>
-		</MemoryRouter>
+		<AuthProvider>
+			<MemoryRouter initialEntries={[path]}>
+				<Routes>
+					<Route path="/compare-viewer" element={<CompareViewerPage />} />
+				</Routes>
+			</MemoryRouter>
+		</AuthProvider>
 	);
 
 describe("CompareViewerPage", () => {
@@ -74,19 +78,38 @@ describe("CompareViewerPage", () => {
 		expect(await screen.findByText("Case 1")).toBeTruthy();
 		expect(await screen.findByText("Case 2")).toBeTruthy();
 
-		// The toolbar (and its Sync group) is hidden by default, like the single viewer's
-		// top toolbar — reveal it via the floating gear, then open the Sync flyout.
-		fireEvent.click(await screen.findByRole("button", { name: /toggle toolbar/i }));
-		fireEvent.click(screen.getByRole("button", { name: /^sync$/i }));
+		// The current compare viewer opens full-bleed with its toolbar collapsed.
+		fireEvent.click(screen.getByRole("button", { name: "Toggle toolbar" }));
+		fireEvent.click(screen.getByRole("button", { name: "Sync" }));
 		expect(screen.getByText(/Link scroll/i)).toBeTruthy();
 
 		// The isolated Cornerstone setup is invoked once with both viewport elements.
 		await vi.waitFor(() => expect(setupCompare).toHaveBeenCalledTimes(1));
 	});
 
-	it("prompts when ids are missing", async () => {
+	it("asks for both case ids when the URL does not include them", async () => {
 		renderAt("/compare-viewer");
-		expect(await screen.findByText(/Provide two case ids/i)).toBeTruthy();
+		expect(await screen.findByText(/Provide two case ids in the URL/)).toBeInTheDocument();
 		expect(setupCompare).not.toHaveBeenCalled();
+	});
+
+	it("does not initialize until both case ids are present", async () => {
+		renderAt("/compare-viewer?a=7");
+		expect(await screen.findByText(/Provide two case ids in the URL/)).toBeInTheDocument();
+		expect(setupCompare).not.toHaveBeenCalled();
+	});
+
+	it("ends a failed load with a clear error and a back link (no endless spinner)", async () => {
+		setupCompare.mockRejectedValueOnce(Object.assign(new Error("HTTP 404"), { which: "a" }));
+		const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
+		renderAt("/compare-viewer?a=99999999&b=2");
+
+		expect(await screen.findByText(/Couldn't load one or both cases/)).toBeInTheDocument();
+		expect(screen.queryByText(/Loading both cases/)).toBeNull();
+		fireEvent.click(screen.getByRole("button", { name: "Toggle toolbar" }));
+		expect(screen.getByRole("link", { name: "Back to comparison" })).toHaveAttribute(
+			"href", "/compare?a=99999999&b=2"
+		);
+		errorLog.mockRestore();
 	});
 });

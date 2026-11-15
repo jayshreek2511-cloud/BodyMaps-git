@@ -1,333 +1,68 @@
-# Backend
+# BodyMaps website
 
-Automatic reports provide segmentation measurements only, with disease status
-explicitly not assessed. Stored report text is available separately as an
-unverified reference and excluded from the default PDF. See
-[report evidence and coverage](docs/report-evidence.md) for the contract,
-limitations, and regression checks.
+CT library and AI segmentation viewer for PanTS, CancerVerse and AbdomenAtlas: browse in 2D and 3D, upload a CT for segmentation, annotate and review. For non-clinical use only.
 
-The viewer's AI assistant also needs its model service running. See
-[AI model setup and persistent Ollama service](PanTS-Demo/src/components/AIAssistant/README_AI_MODEL_SETUP.md#hosting-the-bodymaps-ai-models-ollama-on-the-server)
-for installation, restart, and health checks. Restarting Flask alone does not
-start Ollama.
+- `PanTS-Demo/`: frontend (React, Vite, TypeScript)
+- `flask-server/`: backend (Flask, Python 3.11, SQLite)
+- `docs/`: design notes. Dataset, nginx, proxy and optional-service details are in [docs/operations-reference.md](docs/operations-reference.md).
 
-## Live Rooms
+## Run locally
 
-Dataset viewer supports temporary, account-free collaborative review at `/live/<room-id>#<room-key>`. Up to eight equal editors can collaborate for 24 hours, then room files expire. Exports include edited labelmap, annotations, notes, chat, event history, and report without changing canonical dataset files.
+Backend:
 
-Deployment and local service instructions: [`flask-server/deploy/LIVE_ROOMS.md`](flask-server/deploy/LIVE_ROOMS.md).
-
-#### Create Conda Environment
 ```
-conda create -n PanTS_backend python=3.11
-conda activate PanTS_backend
-```
-
-#### Set up environment backend
-```
+conda create -n PanTS_backend python=3.11 && conda activate PanTS_backend
 cd flask-server
-touch .env  # creates the .env file
-nano .env
-```
-
-Inside .env file (see `flask-server/.env.example` for the full list):
-```
-BASE_PATH=/
-
-PANTS_PATH=/folder/where/PanTS
-
-USE_SSL=false
-```
-
-Password reset emails (`/api/auth/forgot-password`) and account verification
-emails (`/api/auth/send-verification` — verifying is what, with a complete
-profile, lifts an account to the 10-scans/day tier) go out over SMTP:
-
-```
-# Amazon SES (the production setup — the credential is a send-only SMTP key,
-# handed to the deployer privately; it never lives in this repository)
-SMTP_HOST=email-smtp.us-east-1.amazonaws.com
-SMTP_PORT=587
-SMTP_STARTTLS=true
-SMTP_USER=<SES SMTP username>
-SMTP_PASSWORD=<SES SMTP password>
-SMTP_FROM=no-reply@thebodymaps.com
-PUBLIC_BASE_URL=https://bodymaps.wse.jhu.edu
-```
-
-`PUBLIC_BASE_URL` is what the emailed links point at, so it must be the address
-users actually visit. `SMTP_FROM` must be an address on a domain the SES
-identity covers. (Gmail SMTP also works for low volume — `smtp.gmail.com`,
-port 587, a 16-character App Password rather than the account password — but
-its ~500 recipients/day cap and suspension behaviour make it unsuitable once
-signups carry verification mail.)
-
-Leave `SMTP_USER`/`SMTP_PASSWORD` unset and both flows still work end to end:
-the message — reset or verification link and all — is printed to the server log
-instead of being sent, and password-signup users simply stay on the 1-scan/day
-tier until mail is configured. That is the intended local-dev path — no mailbox
-needed. OAuth (Google/GitHub) accounts arrive already verified and are
-unaffected either way.
-
-Optional dataset vars:
-```
-# Writable dir for precomputed PanTS low-res volumes (make_lowres.py output)
-PANTS_LOWRES_PATH=/home/visitor/pants_lowres
-
-# CancerVerse (second dataset). Leave unset to disable it.
-CANCERVERSE_PATH=/folder/where/CancerVerse
-CANCERVERSE_LOWRES_PATH=/home/visitor/cancerverse_lowres
-# Optional writable overlay with updated/new scans, current metadata and the tumor index
-CANCERVERSE_OVERLAY_PATH=/home/visitor/cancerverse_v351
-```
-`CANCERVERSE_PATH` holds the cases (`image_only/CV_########/ct.nii.gz`, or the flat `CV_########/ct.nii.gz`); the metadata CSV `CancerVerse_dataset_metadata.csv` sits **next to** that folder (in its parent). Search treats PanTS and CancerVerse as **one collection**: `/api/search`, `/api/facets` and `/api/random` cover both by default (`?dataset=pants` or `?dataset=cancerverse` still narrows them for API clients). CancerVerse has no organ masks, so mask endpoints return `{"masks_available": false}` for it.
-
-**Tumor type.** Every PanTS tumor is pancreatic. CancerVerse annotates 13 organs, so its tumor types come from the released lesion masks: run `scripts/build_cancerverse_index.py --labels CancerVerse_Label.tar.gz --out <overlay>/cancerverse_case_index.json --workers 4` once (about an hour with 2 workers; the stage script runs it for you). It decompresses every mask an annotator touched (a touched mask can be an erased, all-zero annotation, so file size alone is not evidence of a tumor) and skips the untouched ones, verifying that skip on a sample; it exits non-zero if the check ever finds a tumor in a skipped mask. With `--metadata <csv>` it refuses to write the index when the archive lacks more than 0.5% of the CSV's scans, which is what a half-downloaded archive looks like. Without the index file the CancerVerse tumor status simply shows as unknown.
-
-**What "No tumor" means for CancerVerse.** A scan is `tumor = 0` only if it is indexed, none of that patient's scans has an annotated lesion, **and** the patient has no ICD-10 neoplasm code (C00-D49) on any scan. A patient diagnosed with a cancer that was never segmented (metastases, an organ outside the 13) has no lesion mask but is not tumor-free, so their scans count as *unknown* instead. On the current release that is 10,873 scans with no tumor, 9,639 with an annotated tumor and 3,910 unknown. Filter with `tumor_type[]=pancreas&tumor_type[]=liver` (or `tumor_type=liver;kidney`); items carry `dataset`, `tumor types` and `tumor label`. A bare number in `caseid=` always means a PanTS case; CancerVerse ids keep their `CV_` prefix.
-
-**Updating CancerVerse.** The dataset mount is read-only, so updates go into the overlay and the site prefers it. `scripts/plan_cancerverse_update.py` compares the server copy with the published release and writes the list of new or changed CTs; `scripts/stage_cancerverse_update.sh <plan> <overlay>` downloads and verifies them (size and SHA-256), builds the tumor index, draws the card thumbnails of the staged scans into `<overlay>/profile_only` (`MAKE_PREVIEWS=0` skips), and publishes the metadata CSV last, only if every download succeeded. It is resumable (a re-run only needs disk space for what is still missing), stops after `MAX_CONSECUTIVE_FAILS` (5) failed downloads in a row, validates the plan, and can pin the label archive with `LABELS_SHA256`. It never touches `.env` or restarts anything: add `CANCERVERSE_OVERLAY_PATH`, then reload the backend with the usual deploy procedure when no job is running.
-
-Two more things follow from serving files out of the overlay. (1) nginx needs the `/_bodymaps_volume_cancerverse_overlay/` internal location from `flask-server/deploy/nginx-bodymaps.conf` (alias = the overlay folder); without it overlay CTs are streamed by Gunicorn threads instead of nginx. (2) Overlay files are sent with `Cache-Control: no-cache` (revalidated, a cheap 304), and a replaced scan never uses the old low-res copy; but a browser that already holds one of the 103 changed CTs under the old 7-day `immutable` header keeps showing it until that copy expires.
-
-**Order of results.** In Browse-all and Shuffle the quality ranking lists PanTS before CancerVerse inside the same thumbnail-quality tier (PanTS cases have organ masks; CancerVerse scans are larger and would otherwise fill the first pages). Any filter, such as a tumor type, shows CancerVerse as usual.
-
-#### Build the search/shuffle quality index
-
-Search and shuffle can rank cases by CT file size and thumbnail display quality without
-adding filesystem or vision-model work to API requests. Generate the index offline on
-the host that has the dataset mounted:
-
-```
-ollama pull qwen3-vl:4b
-python scripts/compute_case_quality.py \
-  --out /home/visitor/data/bodymaps_case_quality.v1.json \
-  --datasets all \
-  --vision required \
-  --overwrite
-```
-
-Then set the same path in `flask-server/.env` before starting the backend:
-
-```
-BODYMAPS_CASE_QUALITY_MANIFEST=/home/visitor/data/bodymaps_case_quality.v1.json
-BODYMAPS_THUMBNAIL_VISION_MODEL=qwen3-vl:4b
-```
-
-Use `--resume` instead of `--overwrite` to reuse unchanged CT and thumbnail records.
-`--vision required` fails rather than silently producing an index without vision
-classification. If the manifest is unset or unavailable, ranking falls back to scan
-shape and voxel-spacing metadata.
-
-#### Install the visitor-location database
-
-The analytics page maps where visitors come from, using MaxMind's GeoLite2
-database on this server — no visitor IP is ever sent to a third party. The file
-is ~60MB and not redistributable, so it is not in the repo and each deploy
-fetches its own copy. Get a free licence key at
-https://www.maxmind.com/en/geolite2/signup (Account > Manage License Keys), then:
-
-```
-export MAXMIND_LICENSE_KEY=<your key>
-python scripts/download_geolite.py
-```
-
-It writes `flask-server/data/GeoLite2-City.mmdb` (override with `GEOIP_DB_PATH`).
-Re-run it every month or two — a stale database gets quietly less accurate
-rather than failing. Skip this entirely and the site works fine: locations
-simply aren't recorded and the map says so.
-
-Behind nginx, also set `TRUST_PROXY=true`. Without it every request looks like
-it came from the proxy, so every visitor geolocates to the server itself.
-
-Run backend:
-
-```
 pip install -r requirements.txt
-python app.py
+cp .env.example .env      # set BASE_PATH=/, PANTS_PATH=<PanTS folder>, USE_SSL=false
+python app.py             # serves on 127.0.0.1:5001
 ```
 
-# Frontend
+Frontend (in a second terminal):
 
 ```
 cd PanTS-Demo
-touch .env
-nano .env
-```
-
-Inside .env:
-```
-VITE_API_BASE=http://localhost:5001
-```
-
-#### Run frontend
-
-```
+printf 'VITE_API_BASE=\nVITE_API_PROXY_TARGET=http://127.0.0.1:5001\n' > .env
 npm install
 npm run dev
 ```
 
-# Deploying Updates to the Server
----
+Useful `flask-server/.env` settings (all in `.env.example`): `CANCERVERSE_PATH`, `ABDOMENATLAS_PATH` and their `*_OVERLAY_PATH` for the other datasets; `SMTP_*` for email (unset prints verification links to the log); `TRUST_PROXY=true` behind nginx. The AI assistant needs its own model service, see [AI model setup](PanTS-Demo/src/components/AIAssistant/README_AI_MODEL_SETUP.md#hosting-the-bodymaps-ai-models-ollama-on-the-server).
 
-After pushing changes, SSH into the server and run the following.
+## Deploy to the server
+
+GitHub first: merge the PR into `main`, then on the server (JHU VPN):
 
 ```
 ssh visitor@bdmap1.wse.jhu.edu
-```
-
-#### One-paste deploy (recommended)
-
-Paste this single line; it pulls the latest `main` and runs the tracked deploy
-script, which performs every numbered step below - backup, pull, build,
-migrations, restart - with waits and health checks built in:
-
-```
 cd /home/visitor/PanTS-Viewer && git fetch && git checkout main && git pull --ff-only && bash flask-server/deploy/deploy.sh
 ```
 
-If anything goes wrong it stops immediately, **names the step that failed**,
-and touches nothing after it - fix the problem and either paste the same line
-again (every step is safe to re-run) or continue by hand from that numbered
-step below. `bash flask-server/deploy/deploy.sh check` runs the preflight only
-and changes nothing.
+The script backs up the database, builds the new frontend aside (a failed build never touches the live site), refreshes Python packages, runs migrations, waits for running inference jobs to finish (default 15 minutes, `BODYMAPS_WAIT_FOR_JOBS` seconds), swaps the new frontend in (the previous build is kept as `PanTS-Demo/dist.prev-*`), restarts the backend and checks the site. It takes a lock so two people cannot deploy at once, and it stops at the first failure and **names the step**; rerun the same line (every step is safe to repeat) or continue by hand from that step in [docs/operations-reference.md](docs/operations-reference.md#manual-deploy-steps-fallback). If the restart fails it prints the command that goes back to the previous version.
 
-# The materials below are NOT useful anymore!
+- `bash flask-server/deploy/deploy.sh check` runs the preflight only and changes nothing.
+- On a flaky VPN, run the deploy detached so a dropped connection cannot stop it halfway: `cd /home/visitor/PanTS-Viewer && git fetch && git checkout main && git pull --ff-only && setsid nohup bash flask-server/deploy/deploy.sh > ~/deploy.log 2>&1 < /dev/null &`, then `tail -f ~/deploy.log` (Ctrl-C leaves it running).
+- Live Rooms is optional. If it runs on the machine, set `BODYMAPS_LIVE_ROOMS_RESTART_HOOK` to a script that supports `check` and `restart`; otherwise the script skips it (and warns if something is listening on port 8001).
+- Never restart the backend by hand with `pkill` while jobs may be running.
 
-#### 1. Back up the database
-Accounts, sessions and job state live in SQLite, so take a copy before any deploy that might run migrations.
-```
-cd /home/visitor/PanTS-Viewer/flask-server && cp *.db ~/db-backup-$(date +%F-%H%M).db 2>/dev/null && echo "backed up" || echo "no db found"
-```
+Is the site up? `GET /api/health` is 200 when everything works and 503 when the dataset mount is down (scans answer 503 at once, while search and sign-in keep working). See `flask-server/deploy/OUTAGE_RUNBOOK.md`.
 
-#### 2. Pull latest changes
-Production must always deploy from `main`. Confirm the branch first, then pull.
-```
-cd /home/visitor/PanTS-Viewer
-git fetch
-git checkout main
-git pull
-```
-If `git pull` (or the checkout) refuses because of "local changes would be overwritten," someone edited files directly on the server. Do **not** force past it. Run `git status` to see what changed, then discard each file with `git checkout -- <file>` (or ask the maintainer) before pulling again. The server should never carry local edits.
+## More
 
-### Volume-delivery configuration (administrator required)
+[Report evidence](docs/report-evidence.md) Â· [Website access policy](docs/website-access-policy.md) Â· [Processing pipeline](docs/processing-pipeline.md) Â· [Guest showcase](docs/guest-showcase.md) Â· [Diverse quality search](docs/diverse-quality-search.md) Â· [Account history](docs/account-history-result-loading.md) Â· [Admin runbook](flask-server/deploy/ADMIN_RUNBOOK.md) Â· [Live Rooms](flask-server/deploy/LIVE_ROOMS.md)
 
-The viewer's large immutable CT and mask files must be streamed by nginx, not
-held open by Gunicorn. Once per server (or whenever the dataset paths change),
-an administrator should install the tracked nginx configuration, test it, and
-reload nginx:
+## nnInteractive viewer service
 
-```
-sudo cp /home/visitor/PanTS-Viewer/flask-server/deploy/nginx-bodymaps.conf /etc/nginx/sites-available/bodymaps
-sudo ln -sfn /etc/nginx/sites-available/bodymaps /etc/nginx/sites-enabled/bodymaps
-sudo nginx -t && sudo systemctl reload nginx
+Our viewer uses `nninteractive-client==2.6.0` and a separate model server.
+For a new model environment, install `nnInteractive==2.6.0`. Existing 2.5.1
+model servers remain compatible: the 2.6.0 client has the same remote-session
+and wire-protocol code as 2.5.1. Run the model in its own environment:
+
+```sh
+nninteractive-server --model nnInteractive_v1.0 --device cuda --no-torch-compile
 ```
 
-Then add `BODYMAPS_ACCEL_REDIRECT_ENABLED=true` to
-`/home/visitor/PanTS-Viewer/flask-server/.env`. Do not enable that setting
-before `nginx -t` succeeds: the application intentionally falls back to normal
-Flask delivery until the private nginx locations exist. A CDN cache rule for
-`/api/get-main-nifti/*` and `/api/get-segmentations/*` should also respect the
-existing `Cache-Control: public, max-age=604800, immutable` response header;
-that is what makes this architecture scale beyond one origin server.
-
-#### 3. Rebuild the frontend and refresh backend dependencies
-```
-cd /home/visitor/PanTS-Viewer/PanTS-Demo && npm ci && npm run build
-/home/visitor/.conda/envs/PanTS_backend/bin/pip install -r /home/visitor/PanTS-Viewer/flask-server/requirements.txt
-```
-The `pip install` is a fast no-op when nothing changed, but it is required whenever a PR adds or bumps a Python dependency — otherwise the restarted backend crashes on a missing import and the site goes empty. If `npm run build` errors out, **stop here**: nginx keeps serving the old site until a build succeeds, so fix the error before restarting the backend.
-
-#### 4. Apply database migrations
-Required whenever a PR adds an Alembic revision; a fast no-op otherwise. Skipping it after a schema change leaves the backend querying tables that do not exist.
-```
-cd /home/visitor/PanTS-Viewer/flask-server && /home/visitor/.conda/envs/PanTS_backend/bin/alembic upgrade head
-```
-This step is **mandatory** for the tiered-access release: it carries two
-revisions (`7d4f8c2a9b1e` profile fields on `user_account`, and
-`9e6a1b5d4c2f` the `email_verification_token` table). Without it, signing up
-and editing the profile return 500s. (The earlier account-recovery release's
-two revisions run in the same command if the server ever skipped them.)
-
-#### 4b. One-time for the tiered-access release: email credentials (optional)
-Verification emails need the SES SMTP block in
-`/home/visitor/PanTS-Viewer/flask-server/.env` (the variables are listed in
-the email section near the top of this file). **The credential is not in this
-repository and never will be** — the maintainer sends a one-time link whose
-contents you paste into the SSH terminal as a single block; it appends the
-credentials, restarts the backend, and health-checks it. No editor needed.
-Skipping this is safe: the site
-runs, verification links go to the gunicorn log instead of inboxes, and
-password-signup users simply stay on the 1-scan/day tier until it is added.
-OAuth sign-ins are unaffected either way.
-
-#### 5. Restart the backend
-```
-# Stop the old gunicorn process and wait for the port to free
-pkill -f "gunicorn.*app:app"; sleep 2
-pgrep -f "gunicorn.*app:app" && echo "still running - rerun the line above" || echo "port clear"
-
-# Start a new gunicorn process
-nohup /home/visitor/.conda/envs/PanTS_backend/bin/gunicorn \
-  --worker-class gthread --workers 1 --threads 8 \
-  --bind 127.0.0.1:8000 --timeout 3600 \
-  --chdir /home/visitor/PanTS-Viewer/flask-server \
-  app:app > /tmp/gunicorn.log 2>&1 &
-echo "PID: $!"
-```
-
-#### 6. Verify the backend is running
-Give it a few seconds to load, then check the backend booted, the dataset loads, and masks serve (all three must succeed).
-```
-sleep 8
-curl http://127.0.0.1:8000/api/ping
-curl -s "http://127.0.0.1:8000/api/search?limit=1" | head -c 120; echo
-curl -s -o /dev/null -w "segmentations: %{http_code}\n" "http://127.0.0.1:8000/api/get-segmentations/17.nii.gz"
-```
-Expect `{"message":"pong"}`, a JSON object with `items`, and `segmentations: 200`. If the backend fails to boot, check the log for the traceback.
-
-Then check sign-in is wired up.
-```
-curl -s http://127.0.0.1:8000/api/auth/oauth/providers
-curl -sS -i https://bodymaps.wse.jhu.edu/api/auth/oauth/google | grep -i "^location:" | tr '&' '\n' | grep redirect_uri
-```
-Expect `{"github":true,"google":true}`, then a `redirect_uri` beginning `https%3A%2F%2Fbodymaps.wse.jhu.edu`. A `http://` scheme there means `PUBLIC_BASE_URL` is unset or stale, and every sign-in fails `redirect_uri_mismatch` — the provider matches that string exactly. Note `providers` only reports whether credentials are non-empty, so it still returns `true` for rotated-but-not-updated secrets; those surface as `invalid_client` at sign-in.
-
-Then check password reset can actually send. This asks for a link for an
-address with no account, so nothing is emailed to anyone — it answers 200 either
-way, and the point is what the log says next.
-```
-curl -s -X POST http://127.0.0.1:8000/api/auth/forgot-password \
-  -H 'Content-Type: application/json' -d '{"email":"nobody@example.com"}'
-grep -i "\[mail\]" /tmp/gunicorn.log | tail -5
-```
-Expect `{"ok":true}` and **no** `[mail]` lines. A line saying "SMTP is not
-configured" means `SMTP_USER`/`SMTP_PASSWORD` are unset and emailed links are
-going to the log instead of to users. "SMTP rejected the credentials" means
-the password is wrong for the host: for SES it must be the derived SMTP
-password (not the raw secret key); for Gmail, an App Password (not the
-account password).
-
-Then check the access tiers landed (all three lines matter):
-```
-# Guests may browse but not upload or use the assistant - expect 401 twice
-curl -s -o /dev/null -w "guest upload: %{http_code} (expect 401)\n" -X POST http://127.0.0.1:8000/api/upload-inference-chunk
-curl -s -o /dev/null -w "guest assistant: %{http_code} (expect 401)\n" -X POST -H 'Content-Type: application/json' -d '{"message":"hi"}' http://127.0.0.1:8000/api/ai-command
-
-# A fresh account starts on 1 scan/day and gets a verification email
-curl -s -c /tmp/tiercheck.txt -X POST -H 'Content-Type: application/json' \
-  -d '{"email":"tier-check@example.com","password":"delete-me-123"}' \
-  http://127.0.0.1:8000/api/auth/register > /dev/null
-curl -s -b /tmp/tiercheck.txt http://127.0.0.1:8000/api/me/usage | head -c 120; echo
-```
-Expect `"plan": "free"` with `"daily_scans": 1`, and (with SMTP configured) a
-verification mail in the inbox — without SMTP, the link is in
-`/tmp/gunicorn.log`. Delete the throwaway account afterwards from
-Settings → People as an admin, or leave it; it can do nothing but browse.
-
-Finally, load `https://bodymaps.wse.jhu.edu/upload` in a browser: a
-signed-out visitor is asked to sign in before uploading (this changed in the
-tiered-access release - guests browse, accounts upload), and a signed-in
-account can select a file and run.
-
-Logs are written to `/tmp/gunicorn.log`.
+Set `NNINTERACTIVE_URL=http://127.0.0.1:1527` in the backend environment
+(or the isolated model service URL). This fork uses `NNINTERACTIVE_URL`;
+`NNINTERACTIVE_SERVER_URL` is not read by its predictor. Model weights are
+CC BY-NC-SA 4.0, for non-commercial research use.

@@ -9,7 +9,7 @@
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
     <meta name="theme-color" content="#0F172A" />
     <meta name="description" content="Browse body CT scans in 2D and 3D, upload CT for AI segmentation, and annotate results. For nonclinical use only." />
-    <meta property="og:title" content="BodyMaps: CT Library, Segmentation, and Annotation" />
+    <meta property="og:title" content="BodyMaps: CT library, segmentation, and annotation" />
     <meta property="og:description" content="Browse body CT scans in 2D and 3D, upload CT for AI segmentation, and annotate results. For nonclinical use only." />
     <meta property="og:url" content="https://bodymaps.wse.jhu.edu/" />
     <meta property="og:type" content="website" />
@@ -20,17 +20,76 @@
     <meta property="og:image:height" content="630" />
     <meta property="og:image:alt" content="BodyMaps: The intelligence layer for medical imaging AI" />
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="twitter:title" content="BodyMaps: CT Library, Segmentation, and Annotation" />
+    <meta name="twitter:title" content="BodyMaps: CT library, segmentation, and annotation" />
     <meta name="twitter:description" content="Browse body CT scans in 2D and 3D, upload CT for AI segmentation, and annotate results. For nonclinical use only." />
     <meta name="twitter:image" content="https://bodymaps.wse.jhu.edu/og-image-bodymaps-1200x630.png" />
     <meta name="twitter:image:alt" content="BodyMaps: The intelligence layer for medical imaging AI" />
+    <script>
+      /* Paint the first frame in the page's own colour: light by default, dark
+         for the viewer-type routes. Same pattern as src/helpers/routeSurface.ts. */
+      if (/\/(case|session|reconstruction|live)\/[^/]+\/*$|\/live\/challenge\/[^/]+\/*$|\/learn\/quiz\/[^/]+\/*$|\/(dicom|local-nifti|compare|compare-viewer)\/*$/i.test(location.pathname)) {
+        document.documentElement.classList.add("bm-dark-route");
+      }
+    </script>
     <link href="/src/index.css" rel="stylesheet">
     <link rel="preload" href="/fonts/ibm-plex-sans-v23-latin-normal-400.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="preload" href="/fonts/ibm-plex-sans-v23-latin-normal-600.woff2" as="font" type="font/woff2" crossorigin />
-    <title>BodyMaps: CT Library, Segmentation, and Annotation</title>
+    <title>BodyMaps: CT library, segmentation, and annotation</title>
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "WebApplication",
+        "name": "BodyMaps",
+        "url": "https://bodymaps.wse.jhu.edu/",
+        "description": "Browse body CT scans in 2D and 3D, upload CT for AI segmentation, and annotate results. For nonclinical use only.",
+        "operatingSystem": "Web browser",
+        "isAccessibleForFree": true,
+        "creator": { "@type": "CollegeOrUniversity", "name": "Johns Hopkins University" }
+      }
+    </script>
+    <style>
+      /* The static summary below is what non-JavaScript readers (search crawlers, link previews, AI assistants) see:
+         they read the HTML and ignore CSS. Browsers never paint it: hidden by default, with no script involved, so no
+         frame can show it before the app mounts; only a browser with JavaScript off un-hides it (noscript below).
+         React replaces it on mount. */
+      .bm-static { display: none; max-width: 44rem; margin: 0 auto; padding: 3rem 1.25rem; font: 16px/1.6 "IBM Plex Sans", system-ui, sans-serif; color: #0f172a; }
+      .bm-static h1 { font-size: 2rem; margin: 0 0 .25rem; }
+      .bm-static h2 { font-size: 1.15rem; margin: 2rem 0 .5rem; }
+      .bm-static a { color: #1d4ed8; }
+    </style>
+    <noscript><style>.bm-static { display: block; }</style></noscript>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <!-- Readable without JavaScript. main.tsx uses createRoot (not hydrateRoot), which replaces this on load.
+           nginx answers every page path with this file, so it carries every public page: the build writes the Team,
+           Privacy, Contact, Dataset, Statistics and Workspace sections (not the Terms, by choice) in at the bm-static:pages marker
+           (src/seo/staticSummary.ts). Keep it in step with src/helpers/copy.ts, public/llms.txt and public/sitemap.xml
+           (src/test/crawler.test.ts checks). -->
+      <main class="bm-static">
+        <h1>BodyMaps</h1>
+        <p>The intelligence layer for medical imaging AI</p>
+        <h2>What you can do here</h2>
+        <ul>
+          <li><a href="/dashboard">CT library</a>: search body CT scans from public research datasets, including PanTS and CancerVerse, filter them, and open any scan in a 2D and 3D viewer with its organ and tumor labels.</li>
+          <li><a href="/statistics">Statistics</a>: interactive charts of the library (contrast phase, sex, age at scan, scanner make and model, tumor status, country) that follow your search filters.</li>
+          <li><a href="/upload">Upload a CT</a> (NIfTI or a DICOM series) and run AI segmentation, then review, annotate and refine the result in the browser.</li>
+        </ul>
+        <h2>Segmentation models</h2>
+        <ul>
+          <li><strong>ePAI</strong>: full abdominal organ segmentation, with detailed pancreas and tumor analysis. 25 structures in one pass, including the pancreas gland, duct and 3 tumor subtypes (PDAC, cyst, PNET).</li>
+          <li><strong>Atlas-Net</strong>: the same organ and tumor coverage as ePAI, with segmentations matched to a known anatomical atlas for anatomically consistent results.</li>
+          <li><strong>LesionSegmenter</strong>: fast pancreatic lesion detection, covering lesions in 4 organs in one pass.</li>
+        </ul>
+        <h2>About</h2>
+        <p>BodyMaps is developed by a research team at Johns Hopkins University led by Zongwei Zhou, PhD, with Alan L. Yuille, PhD as scientific advisor.</p>
+        <p><a href="/team">Team</a> · <a href="/contact">Contact</a> · <a href="/privacy">Privacy</a></p>
+        <h2>Pages</h2>
+        <!-- bm-static:pages -->
+        <p><strong>For nonclinical use only. Not medical advice or for patient care.</strong></p>
+        <noscript><p>The viewer and segmentation tools need JavaScript.</p></noscript>
+      </main>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
     <!-- if development -->
     <!-- <script type="module" src="http://localhost:5173/@vite/client"></script>

@@ -1,64 +1,18 @@
 import { preload } from "react-dom";
-import Header from "../../components/Header";
-import SiteFooter from "../../components/SiteFooter";
 import styles from "./TeamPage.module.css";
 
-type Member = {
-  name: string;
-  role: string;
-  photo?: string;
-  /** Verified public profiles only; a card with none stays unlinked. */
-  links?: { linkedin?: string };
-};
-
-// preload only the first member's photo to ensure it loads quickly, improving performance.
-const ZHOU_PHOTO = "/headshots/zongwei-zhou.webp";
-preload(ZHOU_PHOTO, { as: "image", fetchPriority: "high" });
-
-// .webp images are used for better compression and faster loading times. Also, be sure to use small image sizes.
-const MEMBERS: Member[] = [
-  {
-    name: "Zongwei Zhou, PhD",
-    role: "Principal Investigator",
-    photo: ZHOU_PHOTO,
-    links: { linkedin: "https://www.linkedin.com/in/zongwei-zhou" },
-  },
-  {
-    name: "Alan L. Yuille, PhD",
-    role: "Scientific Advisor",
-    photo: "/headshots/alan-yuille.webp",
-  },
-  {
-    name: "Wenxuan Li",
-    role: "PhD Student",
-    photo: "/headshots/wenxuan-li.webp",
-    links: { linkedin: "https://www.linkedin.com/in/wenxuan-li-chelsea" },
-  },
-  {
-    name: "Pedro RAS Bassi",
-    role: "PhD Student",
-    photo: "/headshots/pedro-bassi.webp",
-  },
-  {
-    name: "Jaeden Pangaribuan",
-    role: "Core Contributor",
-    photo: "/headshots/jaeden-pangaribuan.webp"
-  },
-  {
-    name: "Lucy Wu",
-    role: "Core Contributor",
-    photo: "/headshots/lucy-wu.webp",
-  },
-];
+import { MEMBERS, ZHOU_PHOTO, type Member } from "./members";
 
 function Avatar({
   photo,
   name,
   priority,
+  portrait,
 }: {
   photo?: string;
   name: string;
   priority?: boolean;
+  portrait?: boolean;
 }) {
   return (
     <div className={styles.avatarRing}>
@@ -67,9 +21,9 @@ function Avatar({
           <img
             src={photo}
             alt={name}
-            width={120}
-            height={120}
-            className={styles.avatarImg}
+            width={176}
+            height={176}
+            className={`${styles.avatarImg}${portrait ? ` ${styles.avatarPortrait}` : ""}`}
             loading={priority ? "eager" : "lazy"}
             fetchPriority={priority ? "high" : "auto"}
             decoding="async"
@@ -100,7 +54,7 @@ function MemberCard({
 }) {
   return (
     <div className={styles.card}>
-      <Avatar photo={member.photo} name={member.name} priority={priority} />
+      <Avatar photo={member.photo} name={member.name} priority={priority} portrait={member.portrait} />
       <div>
         <div className={styles.memberName}>{member.name}</div>
         <div className={styles.memberRole}>{member.role}</div>
@@ -121,11 +75,11 @@ function MemberCard({
 }
 
 export default function TeamPage() {
+  preload(ZHOU_PHOTO, { as: "image", fetchPriority: "high" });
   return (
     <div className={styles.page}>
-      <Header />
-      <main className={styles.main}>
-        <h1 className={styles.title}>
+      <section className={styles.main} aria-labelledby="team-title">
+        <h1 className={styles.title} id="team-title">
           Meet the <span className={styles.titleBold}>team.</span>
         </h1>
         <div className={styles.grid}>
@@ -133,8 +87,7 @@ export default function TeamPage() {
             <MemberCard key={m.name} member={m} priority={i === 0} />
           ))}
         </div>
-      </main>
-      <SiteFooter />
+      </section>
     </div>
   );
 }

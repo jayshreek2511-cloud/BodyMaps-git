@@ -1,132 +1,35 @@
-/* ===== TeamPage.module.css ===== */
-
-.page {
-  min-height: 100vh;
-  background: #ffffff;
-  display: flex;
-  flex-direction: column;
+.page { width: 100%; min-height: 100%; display:flex; align-items:center; color: #0f172a; }
+.main { width: 100%; max-width: 1280px; margin: 0 auto; padding: 28px 32px; }
+.title { text-align: center; font-size: clamp(36px, 4.4vw, 48px); font-weight: 400; letter-spacing: -.035em; line-height: 1.2; color: #0f172a; margin: 0 0 24px; }
+.titleBold { font-weight: 600; }
+.grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px 24px; }
+.card { display: flex; flex-direction: column; align-items: center; text-align: center; gap: 12px; padding: 16px 12px; border-radius: 24px; border: 1px solid transparent; transition: background .3s, border-color .3s, box-shadow .4s, transform .4s; }
+.card:hover, .card:focus-within { background: #fff; border-color: rgba(15,23,42,.07); box-shadow: 0 22px 48px rgba(15,23,42,.08); transform: translateY(-4px); }
+.avatarRing { width: 112px; height: 112px; border-radius: 50%; border: 2px solid #002d72; background: #fff; padding: 4px; box-sizing: border-box; flex-shrink: 0; }
+.avatarInner { width: 100%; height: 100%; border-radius: 50%; overflow: hidden; background: #f5f7fa; display: flex; align-items: flex-end; justify-content: center; }
+.avatarImg { width: 100%; height: 100%; object-fit: cover; transform: var(--headshot-framing, scale(1)); transition: transform .8s; }
+.card:hover .avatarImg, .card:focus-within .avatarImg { transform: var(--headshot-framing, scale(1)) scale(1.07); }
+.avatarPortrait { --portrait-position: translate(3.646851771069883%, 6.996506784392313%); transform: var(--portrait-position) scale(1.25); transform-origin: center; }
+.avatarImg[src="/headshots/ishita-ahelleya.webp"] { --headshot-framing: translate(-3%, -14%) scale(1.5); }
+.avatarImg[src="/headshots/harleen-sachdev.webp"] { --headshot-framing: translate(-2%, 1%) scale(1.04); }
+.card:hover .avatarPortrait, .card:focus-within .avatarPortrait { transform: var(--portrait-position) scale(1.34); }
+.memberName { font-size: 14px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: #0f172a; margin-bottom: 6px; }
+.memberRole { font-size: 11.5px; font-weight: 500; letter-spacing: .1em; text-transform: uppercase; color: #6b7285; }
+.memberLink { display: inline-block; margin-top: 10px; padding: 4px; border-radius: 4px; font-size: 12.5px; font-weight: 500; color: #002d72; text-decoration: none; }
+.memberLink:hover { color: #00235a; text-decoration: underline; }
+.memberLink:focus-visible { outline: 2px solid #002d72; outline-offset: 3px; }
+@media (min-width: 1001px) and (max-height: 740px) {
+  .main { padding-top: 16px; padding-bottom: 16px; }
+  .title { margin-bottom: 16px; }
+  .card { gap: 10px; padding-top: 10px; padding-bottom: 10px; }
+  .avatarRing { width: 100px; height: 100px; }
 }
-
-.main {
-  flex: 1;
-  width: 100%;
-  box-sizing: border-box;
-  max-width: 1100px;
-  margin: 0 auto;
-  padding: 64px 24px 100px;
-  font-family: "IBM Plex Sans", system-ui, sans-serif;
-}
-
-.title {
-  text-align: center;
-  font-size: 40px;
-  font-weight: 400;
-  color: #1f2533;
-  margin: 0 0 72px;
-}
-
-.titleBold {
-  font-weight: 600;
-}
-
-.grid {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 56px 32px;
-  justify-items: center;
-}
-
-/* ── Member card ── */
-.card {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  text-align: center;
-  gap: 12px;
-}
-
-/* ── Avatar ── */
-.avatarRing {
-  width: 120px;
-  height: 120px;
-  border-radius: 50%;
-  border: 2.5px solid #002D72;
-  padding: 4px;
-  box-sizing: border-box;
-  flex-shrink: 0;
-}
-
-.avatarInner {
-  width: 100%;
-  height: 100%;
-  border-radius: 50%;
-  overflow: hidden;
-  background: #e6e6e6;
-  display: flex;
-  align-items: flex-end;
-  justify-content: center;
-}
-
-.avatarImg {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-}
-
-/* ── Member info ── */
-.memberName {
-  font-size: 13px;
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  color: #1f2533;
-  margin-bottom: 4px;
-}
-
-.memberRole {
-  font-size: 11px;
-  font-weight: 500;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  color: #8a8f99;
-}
-
-/* ── Responsive ── */
-@media (max-width: 767px) {
-  .title {
-    font-size: 32px;
-    margin-bottom: 48px;
-  }
-  .grid {
-    grid-template-columns: repeat(2, 1fr);
-    gap: 40px 24px;
-  }
-}
-
-@media (max-width: 400px) {
-  .main {
-    padding: 40px 16px 80px;
-  }
-  .grid {
-    grid-template-columns: 1fr;
-    gap: 36px;
-  }
-  .avatarRing {
-    width: 100px;
-    height: 100px;
-  }
-}
-
-/* Profile link under the role — small, underlined, brand blue. */
-.memberLink {
-  display: inline-block;
-  margin-top: 6px;
-  font-size: 12px;
-  font-weight: 500;
-  color: #002D72;
-  text-decoration: underline;
-  text-underline-offset: 2px;
-}
-.memberLink:hover {
-  color: #001d4a;
+@media (max-width: 1000px) { .grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@media (max-width: 600px) { .main { padding: 28px 16px; } .title { margin-bottom: 24px; } .grid { grid-template-columns:repeat(2,minmax(0,1fr)); gap: 12px; } }
+@media (max-width: 380px) { .grid { grid-template-columns:1fr; } }
+@media (prefers-reduced-motion: reduce) { .card, .avatarImg { transition: none; } .card:hover, .card:focus-within, .card:hover .avatarImg, .card:focus-within .avatarImg { transform: none; } }
+@media (prefers-reduced-motion: reduce) { .avatarPortrait, .card:hover .avatarPortrait, .card:focus-within .avatarPortrait { transform: var(--portrait-position) scale(1.25); } }
+@media (prefers-reduced-motion: reduce) {
+  .card .avatarImg[src="/headshots/ishita-ahelleya.webp"],
+  .card .avatarImg[src="/headshots/harleen-sachdev.webp"] { transform: var(--headshot-framing); }
 }

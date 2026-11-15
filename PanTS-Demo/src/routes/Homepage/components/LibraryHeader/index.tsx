@@ -24,20 +24,22 @@ export default function LibraryHeader({
   return (
     <div className={styles.sectionHeader}>
       <span>Browse Library</span>
-      <div className="flex flex-wrap items-center justify-end gap-x-5 gap-y-2">
-        <button className={styles.actionBtn} onClick={onBrowseAll}>
-          <IconDatabase size={14} />
+      <div className={styles.actions}>
+        <button type="button" className={styles.actionBtn} onClick={onBrowseAll}>
+          <IconDatabase size={14} aria-hidden="true" />
           Browse all
         </button>
-        <button className={styles.actionBtn} onClick={onShuffle}>
-          <IconArrowsShuffle size={14} />
+        <button type="button" className={styles.actionBtn} onClick={onShuffle}>
+          <IconArrowsShuffle size={14} aria-hidden="true" />
           Shuffle Cases
         </button>
         <button
+          type="button"
+          aria-pressed={showSaved}
           className={`${styles.actionBtn} ${showSaved ? styles.actionBtnActive : ""}`}
           onClick={() => setShowSaved((v) => !v)}
         >
-          <IconBookmark size={14} />
+          <IconBookmark size={14} aria-hidden="true" />
           {showSaved
             ? "Back to browse"
             : `Saved${savedCases.length ? ` (${savedCases.length})` : ""}`}

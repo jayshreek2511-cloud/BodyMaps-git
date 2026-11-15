@@ -69,13 +69,34 @@ jobs:
       # tests need. numpy is required because constants.py imports it; requests
       # because Authlib's Flask client imports it.
       - name: Install test deps
-        run: python -m pip install --upgrade pip pytest werkzeug SQLAlchemy Flask-SQLAlchemy alembic argon2-cffi Authlib requests flask-cors numpy scipy nibabel openpyxl pillow python-dotenv reportlab PyPDF2 websockets scikit-image pandas trimesh
+        run: python -m pip install --upgrade pip pytest werkzeug SQLAlchemy Flask-SQLAlchemy alembic argon2-cffi Authlib requests flask-cors numpy scipy nibabel openpyxl pillow python-dotenv reportlab PyPDF2 websockets scikit-image pandas trimesh asgiref
 
       # Catches syntax errors anywhere in the backend (api_blueprint.py etc.)
       # without installing the heavy runtime deps - nothing else in CI parses
       # these files, so a bad merge could otherwise ship an unimportable app.
       - name: Python syntax check
         run: python -m compileall -q .
+
+      - name: Dataset source-to-viewer label mapping
+        env:
+          PERMISSIONS_DIR: ${{ runner.temp }}/bodymaps-label-tests
+        run: python -m pytest tests/unit/test_pants_labelmap.py tests/unit/test_pants_label_routes.py tests/unit/test_mesh_api.py -v
+
+      # Annotators replacing a dataset scan's segmentation for everyone (PanTS, CancerVerse, AbdomenAtlas): the
+      # role gate, the lost-update guard, one version for everybody, meshes, archive and revert; and the
+      # admin-only temporary codes / role grants that decide who is an annotator.
+      - name: Shared annotation override
+        env:
+          PERMISSIONS_DIR: ${{ runner.temp }}/bodymaps-shared-annotation-tests
+        run: python -m pytest tests/unit/test_shared_annotation.py tests/functional/test_admin_endpoints.py -v
+
+      # A model command that fails within seconds of starting is run once more, and its own error text is logged.
+      - name: Model command retry and failure logging
+        run: python -m pytest tests/unit/test_model_command_retry.py -v
+
+      # The MRI collection gate (a sibling of the CT user-dataset gate) and the upload hook that feeds it.
+      - name: User MRI collection
+        run: python -m pytest tests/unit/test_user_mri_dataset.py tests/unit/test_user_collection_hook.py -v
 
       - name: Automatic report evidence and source preservation
         run: python -m pytest tests/unit/test_report_evidence.py tests/unit/test_report_measurements.py tests/unit/test_report_measurement_cache.py tests/unit/test_quiz_report_questions.py -v
@@ -85,18 +106,25 @@ jobs:
 
       # User-dataset admission gatekeeper: quotas, dedup, CT/segmentation validity,
       # promotion into the PanTS-mirroring layout.
-      - name: User-dataset gatekeeper unit tests
-        run: python -m pytest tests/unit/test_user_dataset.py -v
+      - name: User-dataset gatekeeper, provenance and second-opinion unit tests
+        run: python -m pytest tests/unit/test_user_dataset.py tests/unit/test_model_provenance.py tests/unit/test_user_dataset_models.py -v
 
       # Chunked-upload staging area: which chunks the server still holds (what a
       # resuming client checks its cursor against) and the stale-upload sweep.
       - name: Chunk-store unit tests
         run: python -m pytest tests/unit/test_chunk_store.py -v
 
+      - name: Owned sample staging and cleanup
+        run: python -m pytest tests/unit/test_sample_staging.py -v
+
       # SQLite-backed inference job store: leasing/claim exclusivity, cancellation,
       # boot-time reap, legacy import, and job ownership.
       - name: Job-store unit tests
         run: python -m pytest tests/unit/test_job_store.py -v
+
+      # Per-model health for the admin Diagnostics page, from the job table.
+      - name: Model health unit tests
+        run: python -m pytest tests/unit/test_model_health.py -v
 
       # Accounts: argon2 hashing, sessions (create/resolve/expire/revoke), and the
       # register -> cookie -> me -> logout endpoint flow + require_auth guard.
@@ -111,11 +139,111 @@ jobs:
       - name: Guest gating endpoint tests
         run: python -m pytest tests/functional/test_guest_gating.py -v
 
+      - name: Fixed guest showcase admission
+        env:
+          PYTHON_DOTENV_DISABLED: '1'
+          DATABASE_URL: 'sqlite:///:memory:'
+          PANTS_PATH: ''
+          CANCERVERSE_PATH: ''
+          BODYMAPS_CASE_QUALITY_MANIFEST: ''
+        run: python -m pytest tests/unit/test_showcase.py -v
+
+      - name: Website access, profile images and session revocation
+        run: python -m pytest tests/unit/test_access_policy.py tests/functional/test_avatar_endpoints.py tests/functional/test_live_session_revocation.py -v
+
+      # A hung dataset mount (NFS) must make dataset routes answer 503 at once while search, health
+      # and the local-disk viewer keep working. Own step: api.api_blueprint is imported once per process.
+      - name: Dataset-mount gate tests
+        run: python -m pytest tests/functional/test_mount_gate.py -v
+
+      # CancerVerse tumor masks: the builder (label archive -> one viewer mask per scan) and the routes that
+      # serve the mask and its 3D meshes. Own step: api.api_blueprint is imported once per process.
+      - name: CancerVerse tumor-mask builder
+        run: python -m pytest tests/unit/test_cancerverse_masks.py -v
+
+      - name: CancerVerse tumor-mask routes
+        run: python -m pytest tests/functional/test_cancerverse_tumor_masks.py -v
+
+      # AbdomenAtlas, the third dataset: its catalog (metadata -> search columns, the viewer mask table), the
+      # mask builder (per-organ files -> one viewer mask per scan, checked against its CT) and the routes that
+      # serve its CT, mask, thumbnail, 3D meshes and library entries. Own step: api.api_blueprint is imported
+      # once per process.
+      - name: AbdomenAtlas catalog and mask builder
+        run: python -m pytest tests/unit/test_abdomenatlas_catalog.py tests/unit/test_abdomenatlas_masks.py -v
+
+      - name: AbdomenAtlas routes
+        run: python -m pytest tests/functional/test_abdomenatlas_routes.py -v
+
+      # An uploaded label map is combined into one mask (it crashed on every multi-file upload), and a
+      # malformed case id is a 400, not a 500. Own step: api.api_blueprint is imported once per process.
+      - name: Uploaded label-map combine
+        run: python -m pytest tests/unit/test_nifti_label_combine.py -v
+
+      - name: Malformed case ids
+        run: python -m pytest tests/functional/test_invalid_case_ids.py -v
+
+      - name: Owned session mesh metadata cache
+        env:
+          PYTHON_DOTENV_DISABLED: '1'
+          DATABASE_URL: 'sqlite:///:memory:'
+          PANTS_PATH: ''
+          CANCERVERSE_PATH: ''
+          PERMISSIONS_DIR: ${{ runner.temp }}/bodymaps-session-cache-tests
+        run: python -m pytest tests/unit/test_session_mesh_manifest.py -v
+
+      - name: Dataset search ranking
+        env:
+          PYTHON_DOTENV_DISABLED: '1'
+          DATABASE_URL: 'sqlite:///:memory:'
+          PANTS_PATH: ''
+          CANCERVERSE_PATH: ''
+          BODYMAPS_CASE_QUALITY_MANIFEST: ''
+          PERMISSIONS_DIR: ${{ runner.temp }}/bodymaps-search-tests
+        run: |
+          python -m pytest tests/unit/test_search_ranking.py -v
+          python -m pytest tests/unit/test_diverse_search.py -v
+          python -m pytest tests/unit/test_unified_search.py -v
+
+      # Same catalog frames as the search tests, so it runs in the same environment: the numbers behind
+      # the Statistics page, their filters, and that no patient-level field leaves through them.
+      - name: Dataset statistics
+        env:
+          PYTHON_DOTENV_DISABLED: '1'
+          DATABASE_URL: 'sqlite:///:memory:'
+          PANTS_PATH: ''
+          CANCERVERSE_PATH: ''
+          BODYMAPS_CASE_QUALITY_MANIFEST: ''
+          PERMISSIONS_DIR: ${{ runner.temp }}/bodymaps-stats-tests
+        run: python -m pytest tests/unit/test_stats.py -v
+
+      - name: Mount monitor and collection-hook regression tests
+        run: python -m pytest tests/unit/test_mount_health.py tests/unit/test_user_collection_hook.py -v
+
+      # deploy.sh (job wait, lock, rollback hint), site_watchdog.sh and start_backend.sh run for real
+      # against stub commands: a hung mount must never trigger a restart.
+      - name: Deploy and watchdog script tests
+        run: python -m pytest tests/unit/test_deploy_script.py tests/unit/test_site_watchdog.py -v
+
+      # scripts/bake_dataset_meshes.py: bakes real meshes from tiny masks, resumes, stops on a full disk.
+      - name: Dataset mesh baker
+        run: python -m pytest tests/unit/test_bake_dataset_meshes.py -v
+
+      - name: Processing pipeline, adapter and checkpoint tests
+        run: python -m pytest tests/unit/test_inference_pipeline.py tests/unit/test_pipeline_adapters.py tests/unit/test_openvae_checkpoint.py tests/unit/test_verify_processing_pipeline.py -v
+
+      - name: Authenticated processing pipeline routes
+        run: python -m pytest tests/functional/test_inference_pipeline_routes.py -v
+
       # Plan limits: which models a plan may run, the rolling daily quota, the
       # concurrency slot, and the assistant allowance. These gate real work, so a
       # regression here silently hands out free GPU time.
       - name: Plan-limit unit tests
         run: python -m pytest tests/unit/test_plan_store.py -v
+
+      # R-Super releases: viewer-label mapping (lesions painted last), the command each release
+      # runs, and dispatch by model id.
+      - name: R-Super model tests
+        run: python -m pytest tests/unit/test_rsuper_models.py -v
 
       - name: Live Rooms unit and websocket tests
         run: python -m pytest tests/unit/test_live_room_store.py tests/unit/test_live_quiz.py -v

@@ -1,5 +1,5 @@
 alembic==1.20.0
-argon2-cffi==23.1.0
+argon2-cffi==25.1.0
 Authlib==1.3.2
 blinker==1.8.2
 certifi==2026.7.22
@@ -13,7 +13,7 @@ Flask-SQLAlchemy==3.1.1
 # Offline IP -> city lookups for the analytics map. Needs a GeoLite2-City.mmdb
 # on disk (scripts/download_geolite.py); absent, lookups return None.
 geoip2==5.3.0
-greenlet==3.1.1
+greenlet==3.5.6
 gunicorn==23.0.0
 idna==3.10
 iniconfig==2.3.0
@@ -21,6 +21,10 @@ itsdangerous==2.2.0
 Jinja2==3.1.4
 Mako==1.3.8
 nibabel==5.2.1
+# Remote client for the interactive segmentation model server (point/box/
+# scribble/lasso prompts). Client only — no torch; the model itself runs in
+# the separate nninteractive-server process (see "Interactive segmentation" in README.md).
+nninteractive-client==2.6.0
 numpy>=2.0
 openpyxl
 packaging==24.1
@@ -31,19 +35,19 @@ psycopg2-binary==2.9.10
 pymongo==4.18.1
 pytest==8.3.3
 PyPDF2==3.0.1
-python-dotenv==1.2.3
+python-dotenv==1.2.4
 requests==2.34.2
 reportlab==4.4.1
 scikit-image>=0.26.0
 scipy>=1.13.0
 setuptools==84.0.0
 SimpleITK>=2.4.0
-SQLAlchemy==2.1.1
+SQLAlchemy==2.1.6
 trimesh>=5.1.0
 typing_extensions>=4.15.0
 tzlocal==5.4.4
 urllib3==2.2.3
 Werkzeug==3.0.3
 websockets==17.1
-wheel==0.45.1
+wheel==0.48.0
 # flupg

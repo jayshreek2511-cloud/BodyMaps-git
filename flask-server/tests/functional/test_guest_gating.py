@@ -2,7 +2,7 @@
 
 The upload endpoints and the AI assistant were open to unauthenticated
 requests; the only real gate was /run-inference. These tests pin the new
-boundary: guests browse, accounts upload and chat.
+boundary: website data, uploads, and chat require an authenticated account.
 
 api.api_blueprint has import-time side effects (it creates directories from
 env-configured paths), so the fixture points every path at a temp dir before
@@ -57,6 +57,8 @@ def app(tmp_path_factory):
     flask_app = Flask(__name__)
     flask_app.register_blueprint(auth_bp.auth_blueprint, url_prefix="/api")
     flask_app.register_blueprint(api_bp.api_blueprint, url_prefix="/api")
+    from api.access_policy import install_access_policy
+    install_access_policy(flask_app)
     yield flask_app
     engine.reset_engine_for_tests()
 
@@ -75,10 +77,12 @@ def _register(client, email="g@h.com"):
 
 
 UPLOAD_ENDPOINTS = [
+    "/api/upload",
     "/api/upload-inference-chunk",
     "/api/finalize-upload",
     "/api/upload-dicom-slice",
     "/api/finalize-dicom",
+    "/api/save-edited-mask/1",
 ]
 
 
@@ -86,6 +90,87 @@ def test_upload_endpoints_refuse_guests(client):
     for endpoint in UPLOAD_ENDPOINTS:
         r = client.post(endpoint, data={})
         assert r.status_code == 401, endpoint
+
+
+def test_dataset_library_is_open_to_guests_but_stays_private_and_uncached(client):
+    for endpoint in ("/api/search", "/api/facets", "/api/random", "/api/stats"):
+        response = client.get(endpoint)
+        assert response.status_code != 401, endpoint
+        assert response.headers["Cache-Control"] == "private, no-store, max-age=0"
+    # Writing, shuffling state and anything beyond the list stays a signed-in action.
+    assert client.post("/api/search").status_code in (401, 405)
+
+
+def test_case_data_and_reports_require_sign_in_before_reading_files(client):
+    for endpoint in (
+        "/api/ai-models", "/api/proxy-image?url=https://huggingface.co/x.jpg",
+        "/api/get-main-nifti/35.nii.gz",
+        "/api/get-segmentations/35.nii.gz", "/api/get-report-data/35",
+        "/api/report/35", "/api/generate-report-pdf/35", "/api/share/shared-token",
+    ):
+        response = client.get(endpoint)
+        assert response.status_code == 401, endpoint
+        assert response.headers["Cache-Control"] == "private, no-store, max-age=0"
+    assert client.post("/api/share/35/token").status_code == 401
+    assert client.get("/api/ping").status_code == 200
+
+
+def test_legacy_upload_writes_nothing_for_guests(client, tmp_path, monkeypatch):
+    import constants
+    monkeypatch.setattr(constants.Constants, "SESSIONS_DIR_NAME", str(tmp_path / "sessions"))
+
+    r = client.post("/api/upload", data={
+        "SESSION_ID": "guest-upload",
+        "MAIN_NIFTI": (io.BytesIO(b"not-a-scan"), "ct.nii.gz"),
+    })
+    assert r.status_code == 401
+    assert not os.path.exists(
+        os.path.join(constants.Constants.SESSIONS_DIR_NAME, "guest-upload"))
+
+
+def test_pull_queue_job_creation_needs_the_worker_token(client, monkeypatch):
+    import api.api_blueprint as api_bp
+
+    monkeypatch.setenv("WORKER_API_TOKEN", "worker-secret")
+    monkeypatch.setattr(
+        api_bp.inference_job_queue, "create_job",
+        lambda **_kwargs: (_ for _ in ()).throw(AssertionError("job was queued")),
+    )
+    scan = lambda: (io.BytesIO(b"scan"), "ct.nii.gz")  # noqa: E731
+
+    assert client.post("/api/jobs", data={"MAIN_NIFTI": scan()}).status_code == 401
+
+    # A signed-in site account is not a worker: no token or a wrong one is refused.
+    _register(client, email="jobs-user@h.com")
+    missing = client.post("/api/jobs", data={"MAIN_NIFTI": scan()})
+    assert missing.status_code == 401
+    assert missing.get_json()["error"] == "Unauthorized worker token"
+    wrong = client.post("/api/jobs", data={"MAIN_NIFTI": scan()},
+                        headers={"X-Worker-Token": "guess"})
+    assert wrong.status_code == 401
+    assert wrong.get_json()["error"] == "Unauthorized worker token"
+
+
+def test_pull_queue_job_creation_works_with_the_worker_token(client, monkeypatch):
+    import api.api_blueprint as api_bp
+
+    monkeypatch.setenv("WORKER_API_TOKEN", "worker-secret")
+    queued = {}
+
+    def fake_create_job(**kwargs):
+        queued.update(kwargs)
+        return {"job_id": "job-1", "session_id": kwargs["session_id"],
+                "model": kwargs["model"], "status": "queued"}
+
+    monkeypatch.setattr(api_bp.inference_job_queue, "create_job", fake_create_job)
+    # The route also needs a signed-in session, like every non-public API.
+    _register(client, email="jobs-worker@h.com")
+    r = client.post("/api/jobs", data={
+        "session_id": "worker-session",
+        "MAIN_NIFTI": (io.BytesIO(b"scan"), "ct.nii.gz"),
+    }, headers={"X-Worker-Token": "worker-secret"})
+    assert r.status_code == 201
+    assert queued["session_id"] == "worker-session"
 
 
 def test_private_session_endpoints_refuse_guests(client):
@@ -155,7 +240,7 @@ def test_assistant_refuses_guests(client):
     for endpoint in ("/api/ai-command", "/api/ai-command-stream"):
         r = client.post(endpoint, json={"message": "hi"})
         assert r.status_code == 401, endpoint
-        assert "Sign in" in (r.get_json() or {}).get("error", "")
+        assert (r.get_json() or {}).get("code") == "authentication_required"
 
 
 def test_assistant_enforces_the_daily_allowance(client):

@@ -28,6 +28,8 @@ class Constants:
     # api_blueprint variables
     BASE_PATH = os.environ.get('BASE_PATH', '/')
     PANTS_PATH = os.environ.get('PANTS_PATH')
+    # Explicit dataset-input convention; uploads/model outputs use viewer IDs.
+    PANTS_LABEL_SCHEMA = os.environ.get('PANTS_LABEL_SCHEMA', 'ipantsmini-v1')
     # Second dataset (CT-only, no masks yet). CV_%08d ids, CSV metadata.
     # Low-res copies live under CANCERVERSE_LOWRES_PATH/image_only/<case>/ct_lowres.nii.gz.
     CANCERVERSE_PATH = os.environ.get('CANCERVERSE_PATH')
@@ -38,7 +40,16 @@ class Constants:
     CANCERVERSE_OVERLAY_PATH = os.environ.get('CANCERVERSE_OVERLAY_PATH')
     CANCERVERSE_META_FILE = os.environ.get('CANCERVERSE_META_FILE')     # explicit CSV path
     CANCERVERSE_INDEX_FILE = os.environ.get('CANCERVERSE_INDEX_FILE')   # explicit case-index JSON
-    DATASET_PREFIXES = {'PanTS': 'PanTS', 'CancerVerse': 'CV'}
+    # Third dataset: AbdomenAtlas 3.0 Mini (the data the AtlasNet model is trained on). BDMAP_%08d ids,
+    # PanTS-like folders (image_only/<id>/ct.nii.gz, mask_only/<id>/segmentations/<organ>.nii.gz) and a
+    # metadata CSV. Its per-organ masks are in the dataset's own numbering, so the viewer mask of each
+    # case (one label map in viewer ids) is built into a writable overlay by
+    # scripts/build_abdomenatlas_masks.py; the card thumbnails and low-res copies go there too.
+    # Everything is optional: unset = the dataset is not in the library.
+    ABDOMENATLAS_PATH = os.environ.get('ABDOMENATLAS_PATH')
+    ABDOMENATLAS_OVERLAY_PATH = os.environ.get('ABDOMENATLAS_OVERLAY_PATH')
+    ABDOMENATLAS_META_FILE = os.environ.get('ABDOMENATLAS_META_FILE')     # explicit CSV path
+    DATASET_PREFIXES = {'PanTS': 'PanTS', 'CancerVerse': 'CV', 'AbdomenAtlas': 'BDMAP'}
     # Where accepted user scans (CT + mask + sublabels) are collected, in a
     # PanTS-mirroring layout (image_only/, mask_only/). Unset => the collection
     # gatekeeper (services/user_dataset.py) is a no-op. Point it at a writable
@@ -88,10 +99,10 @@ class Constants:
         13: "liver",
         14: "lung_left",
         15: "lung_right",
-        16: "pancreas_body",
-        17: "pancreas_head",
-        18: "pancreas_tail",
-        19: "pancreas",
+        16: "pancreas",
+        17: "pancreas_body",
+        18: "pancreas_head",
+        19: "pancreas_tail",
         20: "pancreatic_duct",
         21: "pancreatic_lesion",
         22: "postcava",
@@ -99,9 +110,18 @@ class Constants:
         24: "spleen",
         25: "stomach",
         26: "superior_mesenteric_artery",
-        27: "veins"
+        27: "veins",
+        28: "intestine",
+        29: "renal_vein_left",
+        30: "renal_vein_right",
+        31: "cbd_stent",
+        32: "liver_lesion",
+        33: "kidney_lesion",
+        34: "colon_lesion",
     }
-    
+
+    VIEWER_LABELS = {k + 1: v for k, v in PREDEFINED_LABELS.items()}
+
     MODEL_ALIASES = {
         # GE
         "lightspeed 16": "LightSpeed 16",

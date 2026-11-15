@@ -1,66 +1,18 @@
-.searchInput {
-  flex: 1;
-  padding: 10px 16px;
-  background: rgba(0, 0, 0, 0.04);
-  border: 1px solid rgba(0, 0, 0, 0.08);
-  border-radius: 8px;
-  color: #111111;
-  font-family: "IBM Plex Sans", system-ui, sans-serif;
-  font-size: 13px;
-  outline: none;
-  min-width: 0;
-}
-
-.filterToggle {
-  flex: 1;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 10px 16px;
-  background: rgba(0, 0, 0, 0.04);
-  border: 1px solid rgba(0, 0, 0, 0.08);
-  border-radius: 8px;
-  color: #6a6a6a;
-  font-family: "IBM Plex Sans", system-ui, sans-serif;
-  font-size: 13px;
-  outline: none;
-  cursor: pointer;
-  min-width: 0;
-}
-.filterToggleOpen {
-  background: rgba(0, 0, 0, 0.07);
-}
-
-.filterBadge {
-  background: #002D72;
-  color: #ffffff;
-  font-size: 10px;
-  font-weight: 600;
-  border-radius: 999px;
-  min-width: 16px;
-  height: 16px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  padding: 0 5px;
-}
-
-.searchBtn {
-  padding: 10px 32px;
-  background: #002D72;
-  border: none;
-  border-radius: 8px;
-  color: #ffffff;
-  font-family: "IBM Plex Sans", system-ui, sans-serif;
-  font-size: 13px;
-  font-weight: 600;
-  cursor: pointer;
-  white-space: nowrap;
-}
-
-.chevron {
-  transition: transform 0.2s;
-}
-.chevronOpen {
-  transform: rotate(180deg);
-}
+.searchRow { display: flex; flex-wrap: wrap; gap: 10px; }
+.inputWrap { position: relative; flex: 1 1 280px; min-width: 0; display: flex; }
+.searchIcon { position: absolute; left: 16px; top: 16px; color: #6b7285; pointer-events: none; }
+.searchInput { width: 100%; min-width: 0; height: 50px; padding: 0 16px 0 44px; background: #f5f7fa; border: 1px solid rgba(15,23,42,.06); border-radius: 15px; color: #0f172a; font: inherit; font-size: 15px; outline: none; transition: border-color .2s, background .2s, box-shadow .2s; }
+.searchInput:focus { border-color: rgba(0,45,114,.4); background: #fff; box-shadow: 0 0 0 4px rgba(104,172,229,.2); }
+.filterToggle { flex: 1 1 220px; min-width: 0; height: 50px; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 0 16px; background: #f5f7fa; border: 1px solid rgba(15,23,42,.06); border-radius: 15px; color: #46506a; font: inherit; font-size: 15px; cursor: pointer; transition: background .2s, border-color .2s, box-shadow .2s; }
+.filterToggle:hover { border-color: rgba(0,45,114,.25); }
+.filterToggleOpen { background: #fff; border-color: rgba(0,45,114,.35); box-shadow: 0 0 0 4px rgba(104,172,229,.18); }
+.filterToggle:focus-visible, .searchBtn:focus-visible { outline: 2px solid #002d72; outline-offset: 3px; }
+.filterBadge { background: #002d72; color: #fff; font-size: 10px; font-weight: 600; border-radius: 999px; min-width: 18px; height: 18px; display: inline-flex; align-items: center; justify-content: center; padding: 0 5px; }
+.searchBtn { flex: none; height: 50px; padding: 0 30px; background: #002d72; border: none; border-radius: 15px; color: #fff; font: inherit; font-size: 15px; font-weight: 600; cursor: pointer; white-space: nowrap; box-shadow: 0 10px 24px rgba(0,45,114,.22); transition: background .2s, transform .2s; }
+.searchBtn:hover { background: #00235a; transform: translateY(-1px); }
+.searchBtn:active { transform: scale(.98); }
+.chevron { transition: transform .2s; }
+.chevronOpen { transform: rotate(180deg); }
+@media (max-width: 600px) { .inputWrap { flex-basis: 100%; } .filterToggle { flex-basis: 100%; } .searchBtn { width: 100%; } }
+@media (prefers-reduced-motion: reduce) { .searchInput, .filterToggle, .searchBtn, .chevron { transition: none; } .searchBtn:hover, .searchBtn:active { transform: none; } }
+.searchError { margin: 10px 2px 0; color: #b42318; font-size: 13.5px; }

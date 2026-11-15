@@ -1,6 +1,6 @@
 import { cache, init as coreInit, utilities as csCoreUtils, Enums, eventTarget, getRenderingEngine, imageLoader, metaData, RenderingEngine, setVolumesForViewports, volumeLoader } from "@cornerstonejs/core";
 import type { ColorLUT, Point2, Point3, Color } from "@cornerstonejs/core/types";
-import { cornerstoneNiftiImageLoader, createNiftiImageIdsAndCacheMetadata, init as niftiImageLoaderInit } from "@cornerstonejs/nifti-volume-loader";
+import { cornerstoneNiftiImageLoader, init as niftiImageLoaderInit } from "@cornerstonejs/nifti-volume-loader";
 import * as cornerstoneTools from '@cornerstonejs/tools';
 import { init as cornerstoneToolsInit } from '@cornerstonejs/tools';
 import { SegmentationRepresentations } from "@cornerstonejs/tools/enums";
@@ -10,8 +10,50 @@ import vtkDataArray from "@kitware/vtk.js/Common/Core/DataArray";
 import vtkImageMarchingCubes from "@kitware/vtk.js/Filters/General/ImageMarchingCubes";
 import type { MaskingArea } from "../components/segmentation/MaskingSelect";
 import { createOperationGeneration } from "./viewer/operationGeneration";
+import { assertCurrentViewerTarget, type ViewerOperationTarget } from "./viewer/viewerOperationTarget";
 import { rollbackVolumeUpgrade } from "./viewer/volumeUpgrade";
+import { replaceVolumeTransaction } from "./viewer/replaceVolumeTransaction";
 import { addVolumeLabelmap } from "./viewer/addVolumeLabelmap";
+import { createNiftiImageIdsAndCacheMetadata } from "./viewer/loadNiftiImageIds";
+import { parallelPair } from './viewer/parallelVolumes';
+import { encodeSegmentationSavePayload } from "./viewer/segmentationSavePayload";
+import { gzipBytes } from "./viewer/gzipBytes";
+import { savedRevision, rememberSavedRevision, structureMetadataHeader, type SavedStructures } from "./viewer/segmentationMetadata";
+import { isIndexInsideGrid } from "./viewer/promptGrid";
+import { rasterizeScribbleStroke } from "./viewer/scribbleMask";
+import { analyzeScan, intensityUnit, mrWindowPresets, waitForFrames, type ScanAnalysis, type ScanModality } from "./scanModality";
+
+/** NIfTI scans are medical CTs but do not carry DICOM's Modality metadata. */
+export function _tagNiftiVolumeAsCt<T extends { metadata?: object | null }>(volume: T | null | undefined, modality: ScanModality = "CT"): void {
+  const metadata = volume?.metadata as { Modality?: string } | null | undefined;
+  if (!metadata || metadata.Modality) return;
+  metadata.Modality = modality;
+}
+
+// Modality chosen for the NIfTI volume on screen, so the full-resolution swap re-tags the same way.
+let _niftiModality: ScanModality = "CT";
+
+function _analyzeVolume(volume: { voxelManager?: { getCompleteScalarDataArray?: () => ArrayLike<number> } } | null | undefined, name?: string): ScanAnalysis | null {
+  const data = volume?.voxelManager?.getCompleteScalarDataArray?.();
+  return data && data.length ? analyzeScan(data, name) : null;
+}
+
+
+const segmentationLoadedListeners = new Set<() => void>();
+
+/** Subscribe to the point when the current mask has finished loading all label slices. */
+export function subscribeToSegmentationLoaded(listener: () => void): () => void {
+  segmentationLoadedListeners.add(listener);
+  const current = segmentationId ? cache.getVolume(segmentationId) : undefined;
+  if (current?.loadStatus?.loaded) queueMicrotask(() => {
+    if (segmentationLoadedListeners.has(listener)) listener();
+  });
+  return () => segmentationLoadedListeners.delete(listener);
+}
+
+function notifySegmentationLoaded(): void {
+  for (const listener of [...segmentationLoadedListeners]) listener();
+}
 type viewportIdTypes = 'CT_NIFTI_AXIAL' | 'CT_NIFTI_SAGITTAL' | 'CT_NIFTI_CORONAL';
 
 const {
@@ -97,13 +139,15 @@ const MEASUREMENT_ANNOTATION_STYLE = {
 
 const renderingEngineId = "rendering_engine";
 const toolGroupId = "myToolGroup";
-const DEFAULT_SEGMENTATION_CONFIG = {
+// The border is a fixed part of the look, not a setting: a solid 1px line in each structure's colour keeps its
+// edge readable under the 60% fill, which people can still change.
+export const DEFAULT_SEGMENTATION_CONFIG = {
     fillAlpha: 0.6,
     fillAlphaInactive: 0.6,
     outlineOpacity: 1,
     outlineWidth: 1,
-    renderOutline: false,
-    outlineOpacityInactive: 0
+    renderOutline: true,
+    outlineOpacityInactive: 1
 };
 
 
@@ -143,6 +187,66 @@ type ViewerResourceContext = {
 let _viewerGeneration = 0;
 let _activeViewerContext: ViewerResourceContext | null = null;
 const _imageOwners = new Map<string, number>();
+
+// ---------------------------------------------------------------------------
+// Interactive segmentation safety helpers
+// ---------------------------------------------------------------------------
+const INTERACTIVE_TIMEOUT_MS = 60000;
+const INTERACTIVE_SYNC_TIMEOUT_MS = 15000;
+let _interactiveQueue: Promise<void> = Promise.resolve();
+function _enqueueInteractive<T>(task: () => Promise<T>): Promise<T> {
+  const result = _interactiveQueue.then(task, task);
+  _interactiveQueue = result.then(() => undefined, () => undefined);
+  return result;
+}
+function _isAbortError(e: unknown): boolean {
+  return e instanceof DOMException && e.name === "AbortError" || (e as any)?.name === "AbortError";
+}
+function _classifyInteractiveError(err: unknown, status?: number): string {
+  if (_isAbortError(err)) return "Request timed out. Check your connection and try again.";
+  if (status === 429) return "Server is busy (too many requests). Please wait a moment and try again.";
+  if (status != null && status >= 500) return `Server error (${status}). Please try again later. If this keeps happening, try reloading or contact support.`;
+  if (status === 413) return "Request too large. Try a smaller box or lasso.";
+  if (status === 408) return "Request timed out. Check your connection and try again.";
+  if (err instanceof TypeError) {
+    const msg = String((err as Error).message || "");
+    if (msg.includes("Failed to fetch") || msg.includes("NetworkError") || msg.includes("fetch") || msg.includes("Load failed")) {
+      return "Network error: could not reach the segmentation server. Check your connection and try again.";
+    }
+  }
+  if (err instanceof Error && err.message) return err.message;
+  return "Interactive segmentation failed. Please try again.";
+}
+function _validateNiftiProposal(proposal: { dims: [number, number, number]; data: Uint8Array }, segDims: [number, number, number], segLength: number): void {
+  const [nx, ny, nz] = proposal.dims;
+  if (!Number.isFinite(nx) || !Number.isFinite(ny) || !Number.isFinite(nz) || nx <= 0 || ny <= 0 || nz <= 0) {
+    throw new Error("Server returned an invalid mask (bad dimensions) and it was not applied.");
+  }
+  if (nx !== segDims[0] || ny !== segDims[1] || nz !== segDims[2]) {
+    throw new Error("The proposal's resolution doesn't match the loaded segmentation — try again once loading finishes.");
+  }
+  const expected = nx * ny * nz;
+  if (proposal.data.length !== expected || expected !== segLength) {
+    throw new Error("Server returned a corrupted mask and it was not applied. Try again.");
+  }
+}
+function _shouldRejectProposal(params: { proposalCount: number; currentCount: number; isPositive: boolean; totalVoxels: number }): string | null {
+  const { proposalCount, currentCount } = params;
+  if (proposalCount === 0) {
+    if (currentCount > 0) {
+      return "The interactive update produced an empty mask and was not applied to avoid clearing the organ. Try a different point/box or adjust the interaction.";
+    }
+    return null;
+  }
+  // Authoritative full-mask contract: proposal is the current target buffer.
+  // Reject dramatically smaller masks (<10% of current, when current >500 vox)
+  // as inconsistent for ANY guidance channel — positive/negative are guidance
+  // hints, not guaranteed monotonic operations.
+  if (currentCount > 500 && proposalCount < currentCount * 0.10) {
+    return "The interactive update looks inconsistent (much smaller than the current organ) and was not applied to avoid losing the organ. Try a different prompt.";
+  }
+  return null;
+}
 
 function _resourceKey(value: string | undefined): string {
   const safe = (value ?? "viewer").replace(/[^a-zA-Z0-9_-]+/g, "-").replace(/^-+|-+$/g, "");
@@ -290,6 +394,7 @@ function _disposeViewerContext(context: ViewerResourceContext) {
     _organCentroids = null;
     _customSegmentLabels = {};
     clearEditedSegments();
+    resetMaskEditHistory();
   }
 
   for (const id of context.volumeIds) _releaseContextVolume(context, id);
@@ -505,7 +610,7 @@ export function subscribeToVolumeProgress(
 // tool registration. Mirrors the guard in compareViewer.ts.
 let _cornerstoneInited = false;
 
-export async function renderVisualization(ref1: HTMLDivElement, ref2: HTMLDivElement, ref3: HTMLDivElement, convertedColorLUT: ColorLUT, ctUrl: string, segUrl: string | undefined, _setLoading: React.Dispatch<React.SetStateAction<boolean>>, opts?: { ctImageIds?: string[]; resourceKey?: string; signal?: AbortSignal }) {
+export async function renderVisualization(ref1: HTMLDivElement, ref2: HTMLDivElement, ref3: HTMLDivElement, convertedColorLUT: ColorLUT, ctUrl: string, segUrl: string | undefined, _setLoading: React.Dispatch<React.SetStateAction<boolean>>, opts?: { ctImageIds?: string[]; resourceKey?: string; signal?: AbortSignal; customLabels?: SavedStructures; detectModality?: boolean; scanName?: string }) {
     if (!_cornerstoneInited) {
         coreInit();
         niftiImageLoaderInit();
@@ -645,16 +750,20 @@ export async function renderVisualization(ref1: HTMLDivElement, ref2: HTMLDivEle
     imageLoader.registerImageLoader("nifti", cornerstoneNiftiImageLoader);
     // The CT stack either streams from a NIfTI URL (dataset cases / sessions) or is a
     // set of already-registered DICOM imageIds (local "open DICOM folder" flow).
-    const imageIds = opts?.ctImageIds ?? (await _awaitWithAbort(
-        createNiftiImageIdsAndCacheMetadata({ url: mainNiftiURL }),
-        opts?.signal
-    ));
-    _claimVolumeImages(context, ctVolumeId, imageIds);
-    _throwIfViewerLoadStale(context, opts?.signal);
-    const segmentationImageIds = segmentationURL
-    ? await _awaitWithAbort(createNiftiImageIdsAndCacheMetadata({ url: segmentationURL }), opts?.signal)
-    : [];
-    _claimVolumeImages(context, segmentationVolumeId, segmentationImageIds);
+    const [imageIds, segmentationImageIds] = await _awaitWithAbort(parallelPair(
+        async () => {
+            const ids = opts?.ctImageIds ?? await createNiftiImageIdsAndCacheMetadata({ url: mainNiftiURL });
+            _claimVolumeImages(context, ctVolumeId, ids);
+            _throwIfViewerLoadStale(context, opts?.signal);
+            return ids;
+        },
+        async () => {
+            const ids = segmentationURL ? await createNiftiImageIdsAndCacheMetadata({ url: segmentationURL }) : [];
+            _claimVolumeImages(context, segmentationVolumeId, ids);
+            _throwIfViewerLoadStale(context, opts?.signal);
+            return ids;
+        }
+    ), opts?.signal);
     _throwIfViewerLoadStale(context, opts?.signal);
 
     const viewportInputArray = [
@@ -705,9 +814,28 @@ export async function renderVisualization(ref1: HTMLDivElement, ref2: HTMLDivEle
 
     renderingEngine.setViewports(viewportInputArray);
 
-    const volume = await volumeLoader.createAndCacheVolume(ctVolumeId, { imageIds });
+    const [volume, segmentationVolume] = await parallelPair(
+        async () => {
+            const loaded = await volumeLoader.createAndCacheVolume(ctVolumeId, { imageIds });
+            if (context.disposed) _releaseContextVolume(context, ctVolumeId);
+            _throwIfViewerLoadStale(context, opts?.signal);
+            return loaded;
+        },
+        async () => {
+            if (!segmentationURL || !segmentationImageIds.length) return null;
+            const loaded = await volumeLoader.createAndCacheVolume(segmentationVolumeId, { imageIds: segmentationImageIds });
+            if (context.disposed) _releaseContextVolume(context, segmentationVolumeId);
+            _throwIfViewerLoadStale(context, opts?.signal);
+            return loaded;
+        }
+    );
     _throwIfViewerLoadStale(context, opts?.signal);
-    await volume.load();
+    await parallelPair(async () => { await volume.load(); }, async () => { await segmentationVolume?.load(); });
+    // User-provided NIfTI scans can be CT or MRI (no DICOM Modality to read): classify from the voxels.
+    // Dataset cases are CT by construction and skip the scan.
+    const scan = opts?.detectModality && !opts?.ctImageIds && await waitForFrames(volume, () => _throwIfViewerLoadStale(context, opts?.signal)) ? _analyzeVolume(volume, opts?.scanName) : null;
+    _niftiModality = scan?.modality ?? "CT";
+    _tagNiftiVolumeAsCt(volume, _niftiModality);
     _throwIfViewerLoadStale(context, opts?.signal);
     await setVolumesForViewports(
         renderingEngine,
@@ -718,13 +846,9 @@ export async function renderVisualization(ref1: HTMLDivElement, ref2: HTMLDivEle
 
     renderingEngine.renderViewports(viewportInputArray.map((viewport) => viewport.viewportId));
 
-    if (segmentationURL && segmentationImageIds.length > 0 && segmentation) {
-        const segmentationVolume = await volumeLoader.createAndCacheVolume(segmentationVolumeId, {
-            imageIds: segmentationImageIds
-        });
+    if (segmentationVolume && segmentation) {
         _throwIfViewerLoadStale(context, opts?.signal);
-        await segmentationVolume.load();
-        _throwIfViewerLoadStale(context, opts?.signal);
+        notifySegmentationLoaded();
 
         segmentation.segmentationStyle.setStyle({ type: SegmentationRepresentations.Labelmap, segmentationId: segmentationVolumeId }, DEFAULT_SEGMENTATION_CONFIG);
         segmentation.removeAllSegmentations();
@@ -754,6 +878,10 @@ export async function renderVisualization(ref1: HTMLDivElement, ref2: HTMLDivEle
     _currentCtVolumeId = ctVolumeId;
     segmentationId = segmentationURL ? segmentationVolumeId : "";
     _lastColorLUT = convertedColorLUT;
+    for (const [index, entry] of Object.entries(opts?.customLabels ?? {})) {
+        _customSegmentLabels[Number(index)] = entry.name;
+        registerNewSegmentColor(Number(index), entry.color);
+    }
     renderingEngine.renderViewports(viewportInputArray.map((viewport) => viewport.viewportId));
 
     // Local DICOM can be any modality (MR, PET, …), so the CT window presets are
@@ -775,11 +903,17 @@ export async function renderVisualization(ref1: HTMLDivElement, ref2: HTMLDivEle
         }
     }
 
+    if (scan?.modality === "MR") {
+        const auto = mrWindowPresets(scan)[0];
+        initialVoi = { windowCenter: auto.center, windowWidth: auto.width };
+    }
+
     return {
         viewportIds: viewportInputArray.map((viewport) => viewport.viewportId),
         renderingEngine: renderingEngine,
         volumeId: ctVolumeId,
         initialVoi,
+        scan,
         dispose: () => _disposeViewerContext(context),
     }
     } catch (error) {
@@ -816,15 +950,9 @@ export function setVisibilities(checkState: boolean[]) {
 };
 
 
-// Fill (the solid organ color wash) and outline (the border traced around each segment)
-// are independently controllable — both 0–1. Previously a single "opacity" divided
-// whatever value it was given by 2.4 before applying it, so even 100% only ever reached
-// ~42% actual alpha; that division is gone. renderOutline defaults to false in
-// DEFAULT_SEGMENTATION_CONFIG (no border at all, regardless of outlineOpacity), so this
-// also flips it on/off based on whether the outline slider is above zero.
-// SegmentationStyle.setStyle merges onto the existing style by default (its `merge`
-// param defaults to true), so fill and outline can each be set independently without
-// either call needing to know the other's current value.
+// The fill (the solid organ colour wash) is adjustable, 0–1; the border traced around each segment keeps its fixed look
+// (DEFAULT_SEGMENTATION_CONFIG) and is shown whenever the fill is above 0. SegmentationStyle.setStyle merges onto the
+// existing style by default (its `merge` param defaults to true).
 function _setSegmentationStyle(style: Record<string, unknown>) {
     segmentation.config.style.setStyle(
         { type: csToolsEnums.SegmentationRepresentations.Labelmap, segmentationId },
@@ -837,26 +965,23 @@ function _setSegmentationStyle(style: Record<string, unknown>) {
 }
 
 export function setFillOpacity(fillOpacity: number) {
+    // At 0% the whole mask is hidden: the colour wash and the border go together, and both come back as soon as
+    // the slider leaves 0.
+    const outlineOn = fillOpacity > 0;
     _setSegmentationStyle({
         // Cornerstone's renderFill=false path still writes 0.01 opacity to the
         // labelmap transfer function. Keep fill rendering enabled and set alpha
-        // to zero instead, so 0% removes the tint without changing borders.
+        // to zero instead, so 0% removes the tint.
         renderFill: true,
         renderFillInactive: true,
         fillAlpha: fillOpacity,
         fillAlphaInactive: fillOpacity,
-    });
-}
-
-// renderOutline defaults to false in DEFAULT_SEGMENTATION_CONFIG (no border at all,
-// regardless of outlineOpacity), so this flips it on/off based on whether the slider
-// is above zero.
-export function setOutlineOpacity(outlineOpacity: number) {
-    _setSegmentationStyle({
-        renderOutline: outlineOpacity > 0,
-        outlineOpacity: outlineOpacity,
-        outlineOpacityInactive: outlineOpacity,
-        outlineWidth: DEFAULT_SEGMENTATION_CONFIG.outlineWidth,
+        // Keep outline rendering on and zero its opacity: Cornerstone skips updating the labelmap when
+        // renderOutline is false, which would leave the old border on screen.
+        renderOutline: true,
+        renderOutlineInactive: true,
+        outlineOpacity: outlineOn ? DEFAULT_SEGMENTATION_CONFIG.outlineOpacity : 0,
+        outlineOpacityInactive: outlineOn ? DEFAULT_SEGMENTATION_CONFIG.outlineOpacityInactive : 0,
     });
 }
 
@@ -910,6 +1035,30 @@ export function setActiveMeasurementTool(toolName: PrimaryMouseToolName | null) 
   });
 }
 
+// Cancel an unfinished measurement or freehand outline before Escape disarms
+// the viewer tool. Cornerstone can otherwise commit a half-drawn Distance.
+export function cancelMeasurementInProgress(): boolean {
+  const engine = getRenderingEngine(renderingEngineId);
+  if (!engine) return false;
+  let cancelled = false;
+  for (const viewportId of Object.values(CINE_VIEWPORT_BY_PANE)) {
+    const element = engine.getViewport(viewportId)?.element;
+    if (!element) continue;
+    let uid: string | undefined;
+    _remoteMeasurementEventDepth += 1;
+    try {
+      uid = cornerstoneTools.cancelActiveManipulations(element);
+    } finally {
+      _remoteMeasurementEventDepth -= 1;
+    }
+    if (!uid) continue;
+    cancelled = true;
+    if (annotation.state.getAnnotation(uid)) annotation.state.removeAnnotation(uid);
+  }
+  if (cancelled) engine.render();
+  return cancelled;
+}
+
 // ---------------------------------------------------------------------------
 // Mask editing — brush/eraser over the segmentation labelmap, undo/redo via
 // Cornerstone's history, and export of the edited labelmap for download.
@@ -921,6 +1070,22 @@ let _activeEditSegment = 1;
 
 export function hasSegmentation(): boolean {
   return !!cache.getVolume(segmentationId);
+}
+
+/** True unless a loaded labelmap proves that the world point is outside its grid. */
+export function isWorldPointInSegmentation(world: Point3): boolean {
+  const volume = cache.getVolume(segmentationId) as any;
+  const dimensions = (volume?.dimensions ?? volume?.voxelManager?.dimensions) as number[] | undefined;
+  if (!volume?.imageData || !dimensions || dimensions.length < 3) return true;
+  const index = volume.imageData.worldToIndex(world).map((value: number) => Math.round(value));
+  return isIndexInsideGrid(index, dimensions);
+}
+
+/** Voxel spacing (mm) for the currently loaded segmentation grid. */
+export function getSegmentationSpacing(): [number, number, number] | null {
+  const spacing = cache.getVolume(segmentationId)?.spacing as number[] | undefined;
+  if (!spacing || spacing.length < 3) return null;
+  return [spacing[0], spacing[1], spacing[2]];
 }
 
 // Hand the primary button to the brush or eraser, or pass null to release it
@@ -957,6 +1122,12 @@ export function colorForNewClass(segmentIndex: number): Color {
 
 export function getCustomSegmentLabels(): Readonly<Record<number, string>> {
   return _customSegmentLabels;
+}
+
+export function setSavedStructureName(index: number, name: string | null): void {
+  if (!Number.isInteger(index) || index < 1 || index > 255) return;
+  if (name === null) delete _customSegmentLabels[index];
+  else if (name.trim() && name.length <= 128) _customSegmentLabels[index] = name.trim();
 }
 
 export type CustomLabelEntry = { name: string; color: Color };
@@ -1032,6 +1203,7 @@ export function createNewAnnotationClass(
   if (!trimmed) return null;
 
   const segmentIndex = _getNextAvailableSegmentIndex();
+  if (segmentIndex > 255 || trimmed.length > 128) return null;
   const assignedColor = color ?? colorForNewClass(segmentIndex);
 
   registerNewSegmentColor(segmentIndex, assignedColor);
@@ -1085,28 +1257,34 @@ export function undoMaskEdit() {
   // Prefer whichever stack was touched more recently, not always the fill
   // stack — a brush stroke after a box-segment (or vice versa) must undo in
   // the order it actually happened.
-  if (canUndoSmartFill() && _lastFillEditTime >= _lastBrushEditTime) {
+  // If the more recent stack has nothing left to undo, fall through to the other one.
+  if (canUndoSmartFill() && (_lastFillEditTime >= _lastBrushEditTime || !csCoreUtils.HistoryMemo.DefaultHistoryMemo.canUndo)) {
     undoSmartFill();
     return;
   }
-  csCoreUtils.HistoryMemo.DefaultHistoryMemo.undo();
+  _nativeHistoryReplay = true;
+  try { csCoreUtils.HistoryMemo.DefaultHistoryMemo.undo(); }
+  finally { _nativeHistoryReplay = false; }
   currentRenderingEngine?.render();
 }
 
 export function redoMaskEdit() {
-  if (canRedoSmartFill() && _lastFillEditTime >= _lastBrushEditTime) {
+  if (canRedoSmartFill() && (_lastFillEditTime >= _lastBrushEditTime || !csCoreUtils.HistoryMemo.DefaultHistoryMemo.canRedo)) {
     redoSmartFill();
     return;
   }
-  csCoreUtils.HistoryMemo.DefaultHistoryMemo.redo();
+  _nativeHistoryReplay = true;
+  try { csCoreUtils.HistoryMemo.DefaultHistoryMemo.redo(); }
+  finally { _nativeHistoryReplay = false; }
   currentRenderingEngine?.render();
 }
 
-export function getMaskEditHistoryState(): { canUndo: boolean; canRedo: boolean } {
+export function getMaskEditHistoryState(): { canUndo: boolean; canRedo: boolean; dirty: boolean } {
   const h = csCoreUtils.HistoryMemo.DefaultHistoryMemo;
   return {
     canUndo: canUndoSmartFill() || h.canUndo,
     canRedo: canRedoSmartFill() || h.canRedo,
+    dirty: _fillHistoryIndex >= 0 || h.canUndo || _fillHistoryOverflowed || _nativeHistoryOverflowed,
   };
 }
 
@@ -1146,6 +1324,9 @@ export function markSegmentEdited(segmentIndex: number) {
 export function clearEditedSegments() {
   _editedSegmentIndices.clear();
   _preEditMaskSnapshots.clear();
+  _organCentroids = null;
+  _presentSegmentIndices = null;
+  _presentSegmentIndicesVolume = null;
 }
 
 export type SegmentationEditDetail = {
@@ -1333,10 +1514,10 @@ function formatAnnotationValue(a: any): string {
     if (typeof stats.angle === "number") return `${formatNum(stats.angle)}°`;
     if (typeof stats.area === "number") {
       const area = `${formatNum(stats.area, 0)} ${stats.areaUnit ?? "mm²"}`;
-      return typeof stats.mean === "number" ? `${area} · mean ${formatNum(stats.mean, 0)} HU` : area;
+      return typeof stats.mean === "number" ? `${area} · mean ${formatNum(stats.mean, 0)}${intensityUnit(getCurrentVolumeModality())}` : area;
     }
-    if (typeof stats.value === "number") return `${formatNum(stats.value, 0)} HU`;
-    if (typeof stats.mean === "number") return `mean ${formatNum(stats.mean, 0)} HU`;
+    if (typeof stats.value === "number") return `${formatNum(stats.value, 0)}${intensityUnit(getCurrentVolumeModality())}`;
+    if (typeof stats.mean === "number") return `mean ${formatNum(stats.mean, 0)}${intensityUnit(getCurrentVolumeModality())}`;
   }
   return "…";
 }
@@ -1569,7 +1750,7 @@ export function stopCine() {
 }
 
 // ---------------------------------------------------------------------------
-// Per-pane flip / rotate — like Cine, these act on whichever pane is currently
+// Per-pane flip — like Cine, these act on whichever pane is currently
 // "in focus" (VisualizationPage tracks that via scroll/click and passes it in).
 // ---------------------------------------------------------------------------
 
@@ -1587,23 +1768,15 @@ export function flipPaneHorizontal(pane: CinePane): void {
   }
 }
 
-// Rotates 90° clockwise from wherever the pane currently sits (cumulative — four
-// clicks return to the start). NOTE: cornerstone's rotation-angle sign convention
-// relative to "on-screen clockwise" isn't independently confirmed here — if a
-// case turns out to visibly rotate counter-clockwise instead, flip the `+ 90`
-// below to `- 90` (mod still needs the `+ 360` to stay positive in that case).
-export function rotatePane90Clockwise(pane: CinePane): void {
+// Mirrors the pane top-bottom. Same toggle behavior as flipPaneHorizontal: a second
+// call on the same pane un-flips it, and flip() renders by itself.
+export function flipPaneVertical(pane: CinePane): void {
   const viewport = _getMprViewport(pane);
   if (!viewport) return;
   try {
-    const next = (viewport.getRotation() + 90) % 360;
-    viewport.setRotation(next);
-    // Unlike flip(), setRotation() only triggers a CAMERA_MODIFIED event — it
-    // never calls render() itself, so without this the rotation wouldn't show
-    // until some unrelated interaction happened to re-render the pane.
-    viewport.render();
+    viewport.flip({ flipVertical: true });
   } catch (e) {
-    console.warn(`Rotate failed for pane "${pane}":`, e);
+    console.warn(`Vertical flip failed for pane "${pane}":`, e);
   }
 }
 
@@ -1744,11 +1917,13 @@ export type MeasurementChangeKind = "completed" | "modified" | "removed";
 
 // Fires for measurement annotations only (crosshair events are filtered out).
 export function subscribeToMeasurementChanges(
-  cb: (kind: MeasurementChangeKind, summary: MeasurementSummary) => void
+  cb: (kind: MeasurementChangeKind, summary: MeasurementSummary) => void,
+  opts?: { includeRemote?: boolean }
 ): () => void {
   const names = MEASUREMENT_TOOL_NAMES as readonly string[];
+  const includeRemote = Boolean(opts?.includeRemote);
   const make = (kind: MeasurementChangeKind) => (evt: Event) => {
-    if (_remoteMeasurementEventDepth > 0) return;
+    if (!includeRemote && _remoteMeasurementEventDepth > 0) return;
     const a = (evt as CustomEvent).detail?.annotation;
     if (!a?.annotationUID || !names.includes(a?.metadata?.toolName)) return;
     cb(kind, toSummary(a));
@@ -1759,7 +1934,7 @@ export function subscribeToMeasurementChanges(
     [cornerstoneTools.Enums.Events.ANNOTATION_REMOVED, make("removed") as EventListener],
   ];
   const historyRedo = ((evt: Event) => {
-    if (_remoteMeasurementEventDepth > 0) return;
+    if (!includeRemote && _remoteMeasurementEventDepth > 0) return;
     const annotationUid = (evt as CustomEvent).detail?.id as unknown;
     const restored = typeof annotationUid === "string" ? annotation.state.getAnnotation(annotationUid) : null;
     const toolName = restored?.metadata?.toolName as unknown;
@@ -1941,7 +2116,8 @@ async function _rebuildSegmentationRepresentations() {
  * Returns the new volumeId, or null on failure (caller keeps the current
  * volume — nothing is torn down until the new one is fully loaded).
  */
-export async function upgradeCtVolume(fullResCtUrl: string): Promise<string | null> {
+let _hdUpgradeSequence = 0;
+export async function upgradeCtVolume(fullResCtUrl: string, signal?: AbortSignal): Promise<string | null> {
   const engine = currentRenderingEngine;
   const context = _activeViewerContext;
   if (!engine || !context || context.disposed) return null;
@@ -1951,14 +2127,15 @@ export async function upgradeCtVolume(fullResCtUrl: string): Promise<string | nu
   let swappedToNewVolume = false;
   try {
     imageIds.push(...await createNiftiImageIdsAndCacheMetadata({ url: fullResCtUrl }));
-    newVolumeId = `bodymaps-ct-${context.key}-g${context.generation}-hd`;
+    newVolumeId = `bodymaps-ct-${context.key}-g${context.generation}-hd${++_hdUpgradeSequence}`;
     context.volumeIds.add(newVolumeId);
     _claimVolumeImages(context, newVolumeId, imageIds);
-    _throwIfViewerLoadStale(context);
+    _throwIfViewerLoadStale(context, signal);
     const volume = await volumeLoader.createAndCacheVolume(newVolumeId, { imageIds });
-    _throwIfViewerLoadStale(context);
+    _throwIfViewerLoadStale(context, signal);
     await volume.load();
-    _throwIfViewerLoadStale(context);
+    _tagNiftiVolumeAsCt(volume, _niftiModality);
+    _throwIfViewerLoadStale(context, signal);
 
     // Preserve each pane's camera so the swap is visually seamless.
     const cameras = new Map<string, unknown>();
@@ -1971,7 +2148,7 @@ export async function upgradeCtVolume(fullResCtUrl: string): Promise<string | nu
     }
     await setVolumesForViewports(engine, [{ volumeId: newVolumeId }], MPR_VIEWPORT_IDS);
     swappedToNewVolume = true;
-    _throwIfViewerLoadStale(context);
+    _throwIfViewerLoadStale(context, signal);
     for (const viewportId of MPR_VIEWPORT_IDS) {
       const camera = cameras.get(viewportId);
       if (!camera) continue;
@@ -1982,7 +2159,7 @@ export async function upgradeCtVolume(fullResCtUrl: string): Promise<string | nu
       }
     }
     await _rebuildSegmentationRepresentations();
-    _throwIfViewerLoadStale(context);
+    _throwIfViewerLoadStale(context, signal);
 
     // The shaded 3D volume view renders its own private copy of the CT (never the
     // shared volume — see _volume3DCopyId), so there is nothing to re-target here.
@@ -2036,25 +2213,67 @@ export async function upgradeCtVolume(fullResCtUrl: string): Promise<string | nu
  * Returns true on success; false leaves the existing (low-res) labelmap in
  * place — caller should keep annotation disabled in that case.
  */
-export async function upgradeSegmentationVolume(fullResSegUrl: string): Promise<boolean> {
-  if (!cache.getVolume(segmentationId)) return false;
+export async function upgradeSegmentationVolume(fullResSegUrl: string, signal?: AbortSignal): Promise<boolean> {
+  const context = _activeViewerContext;
+  const targetSegmentationId = segmentationId;
+  if (!context || context.disposed || context.segmentationId !== targetSegmentationId || !cache.getVolume(targetSegmentationId)) return false;
+  // Stage under a distinct ID: removing the live cache entry before a download
+  // succeeds destroys the only recoverable labelmap (including unsaved edits).
+  const upgradedSegmentationId = `${targetSegmentationId}-hd-${++_segmentationUpgradeSequence}`;
+  context.volumeIds.add(upgradedSegmentationId);
+  let upgradedImageIds: string[] = [];
+  let switched = false;
   try {
-    const segmentationImageIds = await createNiftiImageIdsAndCacheMetadata({ url: fullResSegUrl });
-    if (!segmentationImageIds.length) return false;
+    await replaceVolumeTransaction({
+      load: async () => {
+        upgradedImageIds = await createNiftiImageIdsAndCacheMetadata({ url: fullResSegUrl });
+        if (!upgradedImageIds.length) throw new Error("Full-resolution mask has no images");
+        _throwIfViewerLoadStale(context, signal);
+        _claimVolumeImages(context, upgradedSegmentationId, upgradedImageIds);
 
-    cache.removeVolumeLoadObject(segmentationId);
-    const newVolume = await volumeLoader.createAndCacheVolume(segmentationId, {
-      imageIds: segmentationImageIds,
+        const newVolume = await volumeLoader.createAndCacheVolume(upgradedSegmentationId, {
+          imageIds: upgradedImageIds,
+        });
+        _throwIfViewerLoadStale(context, signal);
+        await newVolume.load();
+        _throwIfViewerLoadStale(context, signal);
+      },
+      activate: async () => {
+        switched = true;
+        segmentation.addSegmentations([{
+          segmentationId: upgradedSegmentationId,
+          representation: { type: SegmentationRepresentations.Labelmap,
+            data: { imageIds: upgradedImageIds, volumeId: upgradedSegmentationId } },
+        }]);
+        segmentation.segmentationStyle.setStyle({ type: SegmentationRepresentations.Labelmap, segmentationId: upgradedSegmentationId }, DEFAULT_SEGMENTATION_CONFIG);
+        segmentationId = upgradedSegmentationId;
+        context.segmentationId = upgradedSegmentationId;
+        await _rebuildSegmentationRepresentations();
+        _throwIfViewerLoadStale(context, signal);
+      },
+      retirePrevious: () => {
+        segmentation.removeSegmentation(targetSegmentationId);
+        _releaseContextVolume(context, targetSegmentationId);
+        _organCentroids = null;
+      },
+      restore: async () => {
+        if (switched && _activeViewerContext === context && !context.disposed) {
+          segmentationId = targetSegmentationId;
+          context.segmentationId = targetSegmentationId;
+          segmentation.removeSegmentation(upgradedSegmentationId);
+          await _rebuildSegmentationRepresentations();
+        }
+      },
+      discardReplacement: () => _releaseContextVolume(context, upgradedSegmentationId),
     });
-    await newVolume.load();
-
-    await _rebuildSegmentationRepresentations();
     return true;
   } catch (e) {
     console.warn("Full-res segmentation upgrade failed; keeping the low-res labelmap.", e);
     return false;
   }
 }
+
+let _segmentationUpgradeSequence = 0;
 
 // ---------------------------------------------------------------------------
 // Click-to-segment / box-to-segment (interactive prompt tools)
@@ -2076,9 +2295,29 @@ export async function upgradeSegmentationVolume(fullResSegUrl: string): Promise<
 // the right place on the right slice, and confirm undo/segment-switching
 // still behave normally afterward.
 export interface InteractivePrompt {
-  pointLps: Point3;
+  /** Run nnInteractive's zero-shot redraw from the selected class's live mask. */
+  refine?: boolean;
+  pointLps?: Point3;
   boxLps?: [Point3, Point3];
   tolerance?: number;
+  lassoMask?: Uint8Array;
+  lassoBbox?: [[number, number], [number, number], [number, number]];
+  scribbleMask?: Uint8Array;
+  scribbleBbox?: [[number, number], [number, number], [number, number]];
+  includeInteraction?: boolean;
+}
+
+export interface InteractivePromptResult {
+  changed: number;
+  modelFallback: boolean;
+  sessionActive: boolean;
+}
+
+export class PromptSessionLostError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "PromptSessionLostError";
+  }
 }
 
 async function _decompressGzip(buf: ArrayBuffer): Promise<ArrayBuffer> {
@@ -2090,19 +2329,279 @@ async function _decompressGzip(buf: ArrayBuffer): Promise<ArrayBuffer> {
   return await new Response(stream).arrayBuffer();
 }
 
+async function _compressGzip(data: Uint8Array): Promise<ArrayBuffer> {
+	return await gzipBytes(data);
+}
+
+function _toBase64(data: Uint8Array): string {
+  let binary = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < data.length; i += chunk) {
+    binary += String.fromCharCode(...data.subarray(i, Math.min(i + chunk, data.length)));
+  }
+  return btoa(binary);
+}
+
+// ---------------------------------------------------------------------------
+// Active-prompt ledger for undo-sync
+// ---------------------------------------------------------------------------
+// Tracks every surviving nnInteractive prompt for the current editing session
+// so that the backend can replay them after an Undo.  Keyed by
+// `${caseId}:${segmentLabel}:${res}` — the same triple the Flask session store
+// uses — so switching organs gives each organ its own independent history.
+
+export interface PromptRecord {
+  type: "point" | "box" | "lasso" | "scribble";
+  is_positive: boolean;
+  /** LPS coords of the click/seed point */
+  point_lps?: [number, number, number];
+  /** Two LPS corner points for box prompts */
+  box_lps?: [[number, number, number], [number, number, number]];
+  /** Base64-encoded cropped lasso mask */
+  lasso_mask?: string;
+  lasso_bbox?: [[number, number], [number, number], [number, number]];
+  /** Base64-encoded cropped scribble mask */
+  scribble_mask?: string;
+  scribble_bbox?: [[number, number], [number, number], [number, number]];
+}
+
+const _activePrompts = new Map<string, PromptRecord[]>();
+const _promptSessionTokens = new Map<string, string>();
+const _promptInitialMasks = new Map<string, string>();
+const _promptSessionsActive = new Set<string>();
+
+function _promptKey(caseId: string | number, segmentLabel: number | null | undefined, res: string) {
+  return `${caseId}:${segmentLabel ?? "null"}:${res}`;
+}
+
+function _promptSessionToken(caseId: string | number, segmentLabel: number | null | undefined, res: string): string {
+  const key = _promptKey(caseId, segmentLabel, res);
+  let token = _promptSessionTokens.get(key);
+  if (!token) {
+    token = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : `prompt-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    _promptSessionTokens.set(key, token);
+  }
+  return token;
+}
+
+export function clearActivePrompts(caseId: string | number, segmentLabel: number | null | undefined, res: string) {
+  _activePrompts.delete(_promptKey(caseId, segmentLabel, res));
+}
+
+/** Release the model-side lease when a viewer prompt context is abandoned. */
+export function releaseInteractivePromptSession(
+  apiBase: string,
+  caseId: string | number,
+  segmentLabel: number | null | undefined,
+  res: "low" | "full",
+): Promise<void> {
+  const key = _promptKey(caseId, segmentLabel, res);
+  return _enqueueInteractive(async () => {
+    const token = _promptSessionTokens.get(key);
+    if (!token) return;
+    _promptSessionTokens.delete(key);
+    _activePrompts.delete(key);
+    _promptInitialMasks.delete(key);
+    _promptSessionsActive.delete(key);
+    try {
+      await fetch(`${apiBase}/api/interactive-segment/${caseId}/release`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ session_token: token, segment_label: segmentLabel ?? null, res }),
+        credentials: "include",
+        keepalive: true,
+      });
+    } catch {
+      // The backend idle reaper remains the fallback if navigation ends the
+      // request before the short lease-release call completes.
+    }
+  });
+}
+
+export function getActivePrompts(caseId: string | number, segmentLabel: number | null | undefined, res: string): PromptRecord[] {
+  return _activePrompts.get(_promptKey(caseId, segmentLabel, res)) ?? [];
+}
+
+// ---------------------------------------------------------------------------
+// Undo-sync: replay surviving prompts on the backend
+// ---------------------------------------------------------------------------
+export async function syncInteractiveSession(
+  apiBase: string,
+  caseId: string | number,
+  segmentLabel: number | null | undefined,
+  prompts: PromptRecord[],
+  res: "low" | "full",
+  injectBaseline = true,
+): Promise<void> {
+  const task = async (): Promise<void> => {
+    const controller = new AbortController();
+    const tid = setTimeout(() => controller.abort(), INTERACTIVE_SYNC_TIMEOUT_MS);
+    try {
+      const httpRes = await fetch(`${apiBase}/api/interactive-segment/${caseId}/sync`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          active_prompts: prompts,
+          segment_label: segmentLabel ?? null,
+          session_token: _promptSessionToken(caseId, segmentLabel, res),
+          initial_seg_gz_b64: _promptInitialMasks.get(_promptKey(caseId, segmentLabel, res)) ?? null,
+          inject_baseline: injectBaseline,
+          res,
+        }),
+        signal: controller.signal,
+      });
+      if (!httpRes.ok) {
+        let bodyMsg = "";
+        try { const j = await httpRes.json(); if (j?.error) bodyMsg = j.error; } catch { /* ignore */ }
+        const classified = _classifyInteractiveError(new Error(bodyMsg || `Sync failed (HTTP ${httpRes.status})`), httpRes.status);
+        console.warn(`[syncInteractiveSession] sync HTTP ${httpRes.status}: ${classified}`);
+      }
+    } catch (err) {
+      const classified = _classifyInteractiveError(err, (err as any)?.status);
+      console.warn("[syncInteractiveSession] sync failed:", classified, err);
+    } finally {
+      clearTimeout(tid);
+    }
+  };
+  const p = _enqueueInteractive(task);
+  // fire-and-forget for callers that don't await, but keep chain for serialization
+  void p.catch(() => { /* already warned */ });
+  return p;
+}
+
+// ---------------------------------------------------------------------------
+// Persistence: save the full segScalars volume to combined_labels.nii.gz
+// ---------------------------------------------------------------------------
+/**
+ * Extract the live Cornerstone segmentation scalar array, gzip it, and POST
+ * it to /api/save-segmentation/<caseId>.  The backend overwrites
+ * combined_labels.nii.gz atomically.
+ *
+ * Throws with a user-readable message on failure.
+ */
+export async function saveSegmentation(
+  apiBase: string,
+  caseId: string | number,
+  res: "low" | "full" = "low",
+  ownerId?: string | number,
+  /** Save as the version every viewer sees (annotators only). `revision` is the shared revision the
+   *  caller last read from /shared-annotation ("none" when the scan still shows the original). */
+  shared?: { revision: string },
+): Promise<{ labelled_voxels: number }> {
+  const exported = getSegmentationExport();
+  if (!exported) throw new Error("No segmentation volume loaded or scalar data is unavailable.");
+
+  const [nx, ny, nz] = exported.dimensions;
+  const metadata = structureMetadataHeader(getCustomSegmentLabelsForExport());
+  const revision = shared ? shared.revision : savedRevision(apiBase, caseId, ownerId);
+  // The helper copies and validates the live scalar values before its first
+  // asynchronous compression step, so edits made while saving cannot alter it.
+  const compressed = await encodeSegmentationSavePayload(exported.data, [nx, ny, nz]);
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 120_000);
+  try {
+    const resp = await fetch(
+      `${apiBase}/api/${shared ? "save-segmentation-shared" : "save-segmentation"}/${caseId}?res=${res}&nx=${nx}&ny=${ny}&nz=${nz}`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/gzip",
+          "X-Labelmap-Metadata": metadata,
+          ...(ownerId != null ? { "X-Upload-Owner": String(ownerId) } : {}),
+          ...(revision ? { "If-Match": revision } : {}),
+          "X-Labelmap-Geometry": JSON.stringify({
+            dimensions: exported.dimensions,
+            spacing: exported.spacing,
+            origin: exported.origin,
+            direction: exported.direction,
+          }),
+        },
+        body: compressed,
+        credentials: "include",
+        signal: controller.signal,
+      },
+    );
+
+    if (!resp.ok) {
+      let msg = `Save failed (HTTP ${resp.status}).`;
+      try { const j = await resp.json(); if (j?.error) msg = j.error; } catch { /* ignore */ }
+      throw new Error(msg);
+    }
+
+    const result = await resp.json() as { labelled_voxels: number; revision?: string };
+    rememberSavedRevision(apiBase, caseId, result.revision, ownerId);
+    return result;
+  } catch (error) {
+    if (controller.signal.aborted) {
+      throw new Error("Save timed out after 120 seconds. Check your connection and try again.");
+    }
+    throw error;
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+export type SharedAnnotationStatus = {
+  supported: boolean;
+  exists?: boolean;
+  /** The shared mask's revision, "none" while the scan still shows the original. */
+  revision?: string;
+  version?: number | null;
+  saved_by?: string | null;
+  saved_at?: string | null;
+  can_override: boolean;
+};
+
+/** Whether this scan has a shared override, who saved it, and whether the signed-in account may replace it. */
+export async function fetchSharedAnnotationStatus(apiBase: string, caseId: string | number, signal?: AbortSignal): Promise<SharedAnnotationStatus> {
+  const resp = await fetch(`${apiBase}/api/shared-annotation/${encodeURIComponent(String(caseId))}`, {
+    credentials: "include", cache: "no-store", signal,
+  });
+  if (!resp.ok) throw new Error(`Couldn't read the shared annotation status (HTTP ${resp.status}).`);
+  return await resp.json() as SharedAnnotationStatus;
+}
+
+/** The shared revision a save is checked against: the one the person opened the scan at when known. */
+export const revisionForSharedSave = (openedRevision: string | undefined, current: SharedAnnotationStatus): string =>
+  openedRevision ?? current.revision ?? "none";
+
+/**
+ * Save the live segmentation as the version of this dataset scan that EVERY viewer sees.
+ *
+ * `openedRevision` is the shared revision the person was looking at when they opened the scan ("none" while
+ * it showed the original). It is what the server checks, so two annotators cannot silently overwrite each
+ * other: if someone saved since, the server answers 409 and nothing is written. Without it the current
+ * revision is used, which would let a stale tab overwrite a newer fix. Throws with a message safe to show.
+ */
+export async function saveSharedSegmentation(
+  apiBase: string,
+  caseId: string | number,
+  res: "low" | "full" = "low",
+  ownerId?: string | number,
+  openedRevision?: string,
+): Promise<{ labelled_voxels: number }> {
+  const status = await fetchSharedAnnotationStatus(apiBase, caseId);
+  if (!status.supported) throw new Error("This scan can't have a shared version.");
+  if (!status.can_override) throw new Error("You don't have permission to change the shared version.");
+  return saveSegmentation(apiBase, caseId, res, ownerId, { revision: revisionForSharedSave(openedRevision, status) });
+}
+
 /**
  * Send a point/box prompt to the backend's interactive-segment endpoint and
  * merge the returned proposal into the live segmentation volume as
  * `activeSegmentIndex`, restricted to voxels the proposal actually covers
  * (existing voxels elsewhere in the labelmap are untouched).
  *
- * `res` MUST match the grid the current segmentation volume is on (see the
- * module comment above) — pass `isHd ? "full" : "low"` from the caller's own
- * hdReady state, not a guess.
+ * Now stateful: every successful call records the prompt in _activePrompts so
+ * that frontend Undo can replay the surviving list to resync the backend.
+ *
+ * `res` MUST match the grid the current segmentation volume is on — pass
+ * `isHd ? "full" : "low"` from the caller's own hdReady state.
  *
  * Returns the number of voxels changed (0 if the proposal was empty), or
- * throws with a message safe to show the user (the backend already returns
- * plain-English error strings for the common cases — empty grow, no CT, etc).
+ * throws with a message safe to show the user.
  */
 export async function submitInteractiveSegmentPrompt(
   apiBase: string,
@@ -2110,119 +2609,340 @@ export async function submitInteractiveSegmentPrompt(
   activeSegmentIndex: number,
   prompt: InteractivePrompt,
   res: "low" | "full",
-): Promise<number> {
-  const segVolume = cache.getVolume(segmentationId);
-  if (!segVolume) throw new Error("No segmentation loaded for this case.");
-
-  const body: Record<string, unknown> = {
-    point_lps: [prompt.pointLps[0], prompt.pointLps[1], prompt.pointLps[2]],
-    res,
+  segmentLabel?: number | null,
+  /** Caller's cancellation. Aborting it aborts the HTTP request AND stops the
+   *  proposal from ever being written into the labelmap — a viewer "Cancel"
+   *  that let the mask land anyway would be worse than no button at all. */
+  externalSignal?: AbortSignal,
+  promptSessionToken?: string,
+): Promise<InteractivePromptResult> {
+  // Capture the labelmap before entering the global request queue. The queue
+  // can outlive a case navigation or an HD volume replacement; looking up the
+  // module-global segmentationId only when a queued callback starts could
+  // otherwise apply an old case's response to the new case's same-shaped grid.
+  const capturedTarget: ViewerOperationTarget = {
+    generation: _viewerGeneration,
+    segmentationId,
+    volume: cache.getVolume(segmentationId) ?? null,
   };
+  return _enqueueInteractive(async (): Promise<InteractivePromptResult> => {
+  if (externalSignal?.aborted) throw new DOMException("Aborted", "AbortError");
+  assertCurrentViewerTarget(capturedTarget, {
+    generation: _viewerGeneration,
+    segmentationId,
+    volume: cache.getVolume(segmentationId) ?? null,
+  });
+  const segVolume = capturedTarget.volume as ReturnType<typeof cache.getVolume>;
+  if (!segVolume) throw new Error("No segmentation loaded for this case.");
+  const segScalars = (segVolume as any)?.voxelManager?.getCompleteScalarDataArray?.()
+    ?? (segVolume as any)?.scalarData;
+  if (!segScalars) throw new Error("Could not access voxel data to apply the proposal.");
+
+  // ----- build JSON body -----
+  const body: Record<string, unknown> = {
+    res,
+    is_positive: prompt.includeInteraction !== false,
+    segment_label: segmentLabel ?? null,
+    session_token: promptSessionToken ?? _promptSessionToken(caseId, segmentLabel, res),
+    action: prompt.refine ? "refine" : "interact",
+    inject_baseline: false,
+  };
+  const sessionKey = _promptKey(caseId, segmentLabel, res);
+  body.expect_session = !prompt.refine && _promptSessionsActive.has(sessionKey);
+  const isPositive = prompt.includeInteraction !== false;
+
+  const seed = new Uint8Array(segScalars.length);
+  let seedVoxels = 0;
+  for (let i = 0; i < segScalars.length; i++) {
+    if (segScalars[i] === activeSegmentIndex) { seed[i] = 1; seedVoxels++; }
+  }
+  if (prompt.refine && seedVoxels === 0) throw new Error("This class has no voxels to refine yet. Draw or segment it first.");
+  const encodedSeed = (seedVoxels > 0 || !_promptInitialMasks.has(sessionKey) || prompt.refine)
+    ? _toBase64(new Uint8Array(await _compressGzip(seed)))
+    : null;
+  if (encodedSeed && !prompt.refine && !_promptInitialMasks.has(sessionKey)) _promptInitialMasks.set(sessionKey, encodedSeed);
+  if (encodedSeed) {
+    body.initial_seg_gz_b64 = encodedSeed;
+    // If the server evicted an idle session, it can restart from the current
+    // viewer mask instead of silently reverting to the dataset's old label.
+    body.inject_baseline = !prompt.refine;
+  }
+
+  const encodeMask = (arr: Uint8Array) => {
+    let binary = "";
+    const chunk = 0x8000;
+    for (let i = 0; i < arr.length; i += chunk) {
+      const sub = arr.subarray(i, Math.min(i + chunk, arr.length));
+      binary += String.fromCharCode(...sub);
+    }
+    return btoa(binary);
+  };
+
+  // Build the PromptRecord in parallel so we can push it on success
+  const record: PromptRecord = {
+    type: "point",
+    is_positive: prompt.includeInteraction !== false,
+  };
+
+  // Zero-shot refine uses a one-shot session token; it never touches the
+  // long-lived click session or its undo-replay ledger.
+  if (prompt.pointLps) {
+    body.point_lps = [prompt.pointLps[0], prompt.pointLps[1], prompt.pointLps[2]];
+    record.type = "point";
+    record.point_lps = prompt.pointLps as [number, number, number];
+  }
   if (prompt.boxLps) {
     body.box_lps = [
       [prompt.boxLps[0][0], prompt.boxLps[0][1], prompt.boxLps[0][2]],
       [prompt.boxLps[1][0], prompt.boxLps[1][1], prompt.boxLps[1][2]],
     ];
+    record.type = "box";
+    record.box_lps = prompt.boxLps as [[number,number,number],[number,number,number]];
   }
   if (prompt.tolerance != null) body.tolerance = prompt.tolerance;
+  if (prompt.lassoMask && prompt.lassoBbox) {
+    const encoded = encodeMask(prompt.lassoMask);
+    body.lasso_mask = encoded;
+    body.lasso_bbox = prompt.lassoBbox;
+    body.interaction_bbox = prompt.lassoBbox;
+    record.type = "lasso";
+    record.lasso_mask = encoded;
+    record.lasso_bbox = prompt.lassoBbox as [[number,number],[number,number],[number,number]];
+  } else if (prompt.lassoMask) {
+    body.lasso_mask = encodeMask(prompt.lassoMask);
+    record.type = "lasso";
+    record.lasso_mask = body.lasso_mask as string;
+  }
+  if (prompt.scribbleMask && prompt.scribbleBbox) {
+    const encoded = encodeMask(prompt.scribbleMask);
+    body.scribble_mask = encoded;
+    body.scribble_bbox = prompt.scribbleBbox;
+    if (!body.interaction_bbox) body.interaction_bbox = prompt.scribbleBbox;
+    record.type = "scribble";
+    record.scribble_mask = encoded;
+    record.scribble_bbox = prompt.scribbleBbox as [[number,number],[number,number],[number,number]];
+  } else if (prompt.scribbleMask) {
+    body.scribble_mask = encodeMask(prompt.scribbleMask);
+    record.type = "scribble";
+    record.scribble_mask = body.scribble_mask as string;
+  }
 
-  const httpRes = await fetch(`${apiBase}/api/interactive-segment/${caseId}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
+  // ----- network request with timeout/AbortController -----
+  const controller = new AbortController();
+  const tid = setTimeout(() => controller.abort(), INTERACTIVE_TIMEOUT_MS);
+  // Bridge the caller's signal onto our own controller, so one abort path
+  // (the fetch's) covers both the internal timeout and a user cancellation.
+  const forwardAbort = () => controller.abort();
+  externalSignal?.addEventListener("abort", forwardAbort, { once: true });
+  const cleanup = () => {
+    clearTimeout(tid);
+    externalSignal?.removeEventListener("abort", forwardAbort);
+  };
+  let httpRes: Response;
+  try {
+    httpRes = await fetch(`${apiBase}/api/interactive-segment/${caseId}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+  } catch (err) {
+    cleanup();
+    // A caller cancellation is surfaced as a real AbortError so the caller can
+    // tell "the user stopped this" apart from "this failed".
+    if (externalSignal?.aborted) throw new DOMException("Aborted", "AbortError");
+    throw new Error(_classifyInteractiveError(err));
+  }
+  cleanup();
+  // The response may have arrived just as the caller cancelled (or after the
+  // request completed but before we got here) — check before doing any work.
+  if (externalSignal?.aborted) throw new DOMException("Aborted", "AbortError");
   if (!httpRes.ok) {
     let msg = `Interactive segmentation failed (${httpRes.status}).`;
+    let code: string | undefined;
     try {
       const j = await httpRes.json();
       if (j?.error) msg = j.error;
-    } catch { /* body wasn't JSON — keep the generic message */ }
-    throw new Error(msg);
+      code = j?.code;
+    } catch (err) {
+      if (err instanceof PromptSessionLostError) throw err;
+    }
+    if (httpRes.status === 409 && code === "session_lost") {
+      _promptSessionTokens.delete(sessionKey);
+      _activePrompts.delete(sessionKey);
+      _promptInitialMasks.delete(sessionKey);
+      _promptSessionsActive.delete(sessionKey);
+      throw new PromptSessionLostError(msg);
+    }
+    throw new Error(_classifyInteractiveError(new Error(msg), httpRes.status));
   }
 
-  const gz = await httpRes.arrayBuffer();
-  const niiBytes = await _decompressGzip(gz);
-
-  // Parse the proposal mask's voxel data directly from the raw NIfTI bytes,
-  // instead of routing it through Cornerstone's volume loader. An earlier
-  // version created a throwaway Cornerstone volume for this — but Cornerstone
-  // prioritizes/cancels image loads based on which viewports are actively
-  // requesting them, and a volume attached to no viewport gets its loads
-  // cancelled outright ("volume load cancelled" for every slice). Reading
-  // the header ourselves avoids that whole pathway.
-  //
-  // The backend always writes this via nibabel with
-  // `out.header.set_data_dtype('uint8')` (see interactive_segment in
-  // api_blueprint.py) — a single-file .nii, uint8, standard 352-byte data
-  // offset, no extensions. If that ever changes server-side, this parser
-  // needs to change with it.
+  let gz: ArrayBuffer;
+  try {
+    gz = await httpRes.arrayBuffer();
+  } catch (err) {
+    throw new Error(_classifyInteractiveError(err));
+  }
+  let niiBytes: ArrayBuffer;
+  try {
+    niiBytes = await _decompressGzip(gz);
+  } catch (err) {
+    throw new Error(_classifyInteractiveError(err));
+  }
+  // Last gate before the labelmap is touched: decompression can take a moment
+  // on a full-resolution mask, which is exactly the window a user hits Cancel
+  // in. Everything above this line is pure computation, so bailing here costs
+  // nothing and guarantees a cancelled run never mutates the volume.
+  if (externalSignal?.aborted) throw new DOMException("Aborted", "AbortError");
+  assertCurrentViewerTarget(capturedTarget, {
+    generation: _viewerGeneration,
+    segmentationId,
+    volume: cache.getVolume(segmentationId) ?? null,
+  });
   const proposal = _parseNiftiUint8Mask(niiBytes);
 
-  const segScalars = (segVolume as any)?.voxelManager?.getCompleteScalarDataArray?.()
-    ?? (segVolume as any)?.scalarData;
   const segDims = segVolume.imageData.getDimensions() as [number, number, number];
 
   if (!segScalars) throw new Error("Could not access voxel data to apply the proposal.");
-  if (segDims[0] !== proposal.dims[0] || segDims[1] !== proposal.dims[1] || segDims[2] !== proposal.dims[2]) {
-    // Grid mismatch — almost certainly `res` didn't match the segmentation
-    // volume's current resolution. Refuse rather than silently misapply.
-    throw new Error(
-      "The proposal's resolution doesn't match the loaded segmentation — try again once loading finishes."
-    );
+  _validateNiftiProposal(proposal, segDims as [number, number, number], segScalars.length);
+
+  // Validate empty/inconsistent proposal before mutating voxel data
+  let proposalCount = 0;
+  for (let i = 0; i < proposal.data.length; i++) if (proposal.data[i] > 0) proposalCount++;
+  // Never apply an empty/invalid mask: compute current organ size without mutating
+  let currentCountForValidation = 0;
+  for (let i = 0; i < segScalars.length; i++) if (segScalars[i] === activeSegmentIndex) currentCountForValidation++;
+  const rejectionReason = prompt.refine
+    ? (proposalCount === 0 ? "The model found nothing to keep in this class, so it was left as it was." : null)
+    : _shouldRejectProposal({ proposalCount, currentCount: currentCountForValidation, isPositive, totalVoxels: proposal.data.length });
+  if (rejectionReason) throw new Error(rejectionReason);
+  const promptSessionHeader = httpRes.headers.get("X-Prompt-Session");
+  const modelFallback = promptSessionHeader === "none";
+  const sessionActive = promptSessionHeader === "active";
+  if (sessionActive) _promptSessionsActive.add(sessionKey);
+  else _promptSessionsActive.delete(sessionKey);
+  if (proposalCount === 0 && currentCountForValidation === 0) {
+    return { changed: 0, modelFallback, sessionActive };
   }
 
   let changed = 0;
-  // Sparse before/after capture for undo — only voxels this proposal
-  // actually touches AND actually changes (skips a no-op write where the
-  // voxel already held activeSegmentIndex), so undo/redo stay cheap even
-  // though `proposal.data` spans the whole volume.
+  const changedLabels = new Set<number>();
   const touchedIdx: number[] = [];
   const priorValues: number[] = [];
+  const redoValues: number[] = [];
+
+  // nnInteractive contract: add_* interactions refine an authoritative full target
+  // buffer; positive/negative are guidance channels, not guaranteed monotonic ops.
+  // The proposal IS the current segmentation — apply it as the authoritative full
+  // mask for the active segment (both adds and removes, anywhere in the volume).
   for (let idx = 0; idx < proposal.data.length; idx++) {
-    if (proposal.data[idx]) {
-      if (segScalars[idx] !== activeSegmentIndex) {
-        touchedIdx.push(idx);
-        priorValues.push(segScalars[idx]);
-      }
+    const isProposed = proposal.data[idx] > 0;
+    const isCurrentlyTarget = segScalars[idx] === activeSegmentIndex;
+    // A class prediction may claim unlabelled voxels and retract its own
+    // voxels, but it must never overwrite a neighbouring labelled structure.
+    if (isProposed && !isCurrentlyTarget && segScalars[idx] === 0) {
+      changedLabels.add(activeSegmentIndex);
+      touchedIdx.push(idx);
+      priorValues.push(segScalars[idx]);
+      redoValues.push(activeSegmentIndex);
       segScalars[idx] = activeSegmentIndex;
+      changed++;
+    } else if (!isProposed && isCurrentlyTarget) {
+      changedLabels.add(activeSegmentIndex);
+      touchedIdx.push(idx);
+      priorValues.push(segScalars[idx]);
+      redoValues.push(0);
+      segScalars[idx] = 0;
       changed++;
     }
   }
-  if (changed > 0) {
-    (segVolume as any)?.voxelManager?.setCompleteScalarDataArray?.(segScalars);
-    // NOT _rebuildSegmentationRepresentations() — this only mutated voxels
-    // in the SAME already-cached segVolume object, it never swapped which
-    // volume is loaded (unlike upgradeSegmentationVolume, which genuinely
-    // does need the full remove+re-add). A full rebuild tears down and
-    // re-adds every segment's representation on every viewport, which is
-    // both the visible "every class mask flashes/reloads" symptom and
-    // real, avoidable cost on every single click/box prompt. This is the
-    // same lightweight refresh the brush/smart-fill/etc. direct-write paths
-    // already use — it doesn't touch representations or actors, so it also
-    // doesn't disturb camera position/zoom the way rebuilding did.
-    _notifySegmentationChanged();
 
-    // Own undo/redo entry, same shared stack as smart fill / scissors /
-    // lasso (pushEditHistory below) — a SEPARATE stack from brush strokes
-    // (Cornerstone's own HistoryMemo), so undoing a point/box segment never
-    // also reverts (or gets shadowed by) an unrelated brush stroke; see
-    // undoMaskEdit's recency check for how the two stacks interleave.
+  // If proposal was non-empty but identical (changed 0), treat as no-op without history
+  if (changed === 0) {
+    return { changed: 0, modelFallback, sessionActive };
+  }
+
+  if (changed > 0) {
+    const editSegmentIndex = changedLabels.size === 1 ? [...changedLabels][0] : null;
+    (segVolume as any)?.voxelManager?.setCompleteScalarDataArray?.(segScalars);
+    _notifySegmentationChanged(editSegmentIndex);
+
     if (touchedIdx.length > 0) {
+      // Push prompt into ledger BEFORE registering the undo callback so the
+      // closure captures the correct snapshot length.
       const applyAndRefresh = (values: number[]) => {
         touchedIdx.forEach((idx, i) => { segScalars[idx] = values[i]; });
         (segVolume as any)?.voxelManager?.setCompleteScalarDataArray?.(segScalars);
-        _notifySegmentationChanged();
+        _notifySegmentationChanged(editSegmentIndex);
       };
-      const redoValues = touchedIdx.map(() => activeSegmentIndex);
+
+      if (prompt.refine) {
+        // Refinement is an independent one-shot model session, so only the
+        // local mask edit belongs in undo/redo; do not replay it into clicks.
+        pushEditHistory({
+          undo: () => applyAndRefresh(priorValues),
+          redo: () => applyAndRefresh(redoValues),
+        });
+        return { changed, modelFallback, sessionActive };
+      }
+
+      const key = _promptKey(caseId, segmentLabel, res);
+      if (!_activePrompts.has(key)) _activePrompts.set(key, []);
+      const ledger = _activePrompts.get(key)!;
+      ledger.push(record);
+
+      // Snapshot the ledger length at the moment this entry was pushed;
+      // undo pops back to that length (handles out-of-order undo correctly).
+      const promptCountAfterThis = ledger.length;
+
       pushEditHistory({
-        undo: () => applyAndRefresh(priorValues),
-        redo: () => applyAndRefresh(redoValues),
+        undo: () => {
+          applyAndRefresh(priorValues);
+          // Resync backend: pop this prompt and replay the rest (queued, with baseline restoration)
+          ledger.splice(promptCountAfterThis - 1, 1);
+          void syncInteractiveSession(apiBase, caseId, segmentLabel, [...ledger], res, true);
+        },
+        redo: () => {
+          applyAndRefresh(redoValues);
+          // Re-push this prompt and resync (queued, with baseline restoration)
+          if (ledger.length < promptCountAfterThis) ledger.push(record);
+          void syncInteractiveSession(apiBase, caseId, segmentLabel, [...ledger], res, true);
+        },
       });
     }
   }
 
-  return changed;
+  return { changed, modelFallback, sessionActive };
+  });
 }
+
+/** Refine a class in an isolated one-shot session, leaving click history intact. */
+export async function refineClassWithModel(
+  apiBase: string,
+  caseId: string | number,
+  activeSegmentIndex: number,
+  res: "low" | "full",
+  signal?: AbortSignal,
+): Promise<number> {
+  const token = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+    ? crypto.randomUUID()
+    : `refine-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  try {
+    const result = await submitInteractiveSegmentPrompt(
+      apiBase, caseId, activeSegmentIndex, { refine: true }, res, activeSegmentIndex, signal, token,
+    );
+    return result.changed;
+  } finally {
+    try {
+      await fetch(`${apiBase}/api/interactive-segment/${caseId}/release`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ session_token: token, segment_label: activeSegmentIndex, res }),
+      });
+    } catch { /* expiry/LRU cleanup is the fallback if release is unreachable */ }
+  }
+}
+
 
 /**
  * Minimal NIfTI-1 reader for exactly the shape the interactive-segment
@@ -2232,6 +2952,7 @@ export async function submitInteractiveSegmentPrompt(
  * default write format.
  */
 function _parseNiftiUint8Mask(buf: ArrayBuffer): { dims: [number, number, number]; data: Uint8Array } {
+  if (buf.byteLength < 352) throw new Error("Server returned a corrupted mask (too small) and it was not applied. Try again.");
   const view = new DataView(buf);
   // NIfTI-1 header: dim[8] (int16 x8) starts at byte 40; dim[0]=ndims,
   // dim[1..3]=nx,ny,nz. vox_offset (float32) is at byte 108 — where the
@@ -2241,9 +2962,145 @@ function _parseNiftiUint8Mask(buf: ArrayBuffer): { dims: [number, number, number
   const ny = view.getInt16(44, true);
   const nz = view.getInt16(46, true);
   const voxOffset = view.getFloat32(108, true);
+  if (!Number.isFinite(nx) || !Number.isFinite(ny) || !Number.isFinite(nz) || !Number.isFinite(voxOffset)) {
+    throw new Error("Server returned an invalid mask (corrupted header) and it was not applied.");
+  }
+  if (nx <= 0 || ny <= 0 || nz <= 0 || nx > 1024 || ny > 1024 || nz > 1024) {
+    throw new Error("Server returned an invalid mask (bad dimensions) and it was not applied.");
+  }
+  if (voxOffset < 0 || voxOffset >= buf.byteLength) {
+    throw new Error("Server returned a corrupted mask (bad data offset) and it was not applied.");
+  }
   const count = nx * ny * nz;
+  if (count <= 0 || voxOffset + count > buf.byteLength) {
+    throw new Error("Server returned a corrupted mask (size mismatch) and it was not applied.");
+  }
   const data = new Uint8Array(buf, voxOffset, count);
   return { dims: [nx, ny, nz], data };
+}
+
+// Human-readable voxel span of a box selection for the prompt confirm bar's
+// readout chip ("128 × 96 vox · slice 47"). Computed from the two world-space
+// corners exactly the way the interactive-segment payload converts them, so
+// the readout is an honest preview of what the model will receive. Returns
+// null when no CT volume is loaded (the bar then simply omits the readout).
+export function formatBoxVoxelSpan(pane: CinePane, cornerAWorld: Point3, cornerBWorld: Point3): string | null {
+  const ctVolume = _currentCtVolumeId ? cache.getVolume(_currentCtVolumeId) : undefined;
+  if (!ctVolume?.imageData) return null;
+  const axis = _sliceAxisForPane(pane);
+  const a = ctVolume.imageData.worldToIndex(cornerAWorld).map((v: number) => Math.round(v)) as [number, number, number];
+  const b = ctVolume.imageData.worldToIndex(cornerBWorld).map((v: number) => Math.round(v)) as [number, number, number];
+  const lo = [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.min(a[2], b[2])];
+  const hi = [Math.max(a[0], b[0]), Math.max(a[1], b[1]), Math.max(a[2], b[2])];
+  const span = [hi[0] - lo[0] + 1, hi[1] - lo[1] + 1, hi[2] - lo[2] + 1];
+  const inPlane = span.filter((_, d) => d !== axis);
+  const sliceIdx = hi[axis];
+  return `${inPlane[0]} × ${inPlane[1]} vox · slice ${sliceIdx}`;
+}
+
+// Snap a world-space point to the CT voxel grid along the pane's two in-plane
+// axes (the slice-axis coordinate is left untouched — the point already lies
+// on the focal plane). Used by box resize/drag so the visual box exactly
+// matches the voxel bbox the backend receives. Returns the input unchanged
+// (as a new tuple) when no CT volume is loaded.
+export function snapWorldToVoxelGrid(pane: CinePane, world: Point3): Point3 | null {
+  const ctVolume = _currentCtVolumeId ? cache.getVolume(_currentCtVolumeId) : undefined;
+  if (!ctVolume?.imageData) return null;
+  const axis = _sliceAxisForPane(pane);
+  const ijk = ctVolume.imageData.worldToIndex(world) as [number, number, number];
+  const snapped: [number, number, number] = [ijk[0], ijk[1], ijk[2]];
+  for (let d = 0; d < 3; d++) {
+    if (d === axis) continue;
+    snapped[d] = Math.round(snapped[d]);
+  }
+  return ctVolume.imageData.indexToWorld(snapped) as Point3;
+}
+
+// Canvas-pixel delta equivalent to +1 voxel along the pane's two in-plane
+// axes (signed to match canvas x/y). Used by the arrow-key box nudge so one
+// keypress moves the box exactly one voxel regardless of zoom. Returns null
+// when no CT volume is loaded.
+export function getVoxelCanvasDelta(pane: CinePane, world: Point3): [number, number] | null {
+  const ctVolume = _currentCtVolumeId ? cache.getVolume(_currentCtVolumeId) : undefined;
+  if (!ctVolume?.imageData) return null;
+  const axis = _sliceAxisForPane(pane);
+  const base = ctVolume.imageData.worldToIndex(world).map((v: number) => Math.round(v)) as [number, number, number];
+  const inPlane = [0, 1, 2].filter((d) => d !== axis);
+  const at = (d: number, delta: number): Point3 => {
+    const ijk: [number, number, number] = [base[0], base[1], base[2]];
+    ijk[d] += delta;
+    return ctVolume.imageData.indexToWorld(ijk) as Point3;
+  };
+  const c0 = worldToVisiblePaneCanvas(pane, at(inPlane[0], 0));
+  const cx = worldToVisiblePaneCanvas(pane, at(inPlane[0], 1));
+  const cy = worldToVisiblePaneCanvas(pane, at(inPlane[1], 1));
+  if (!c0 || !cx || !cy) return null;
+  return [cx[0] - c0[0], cy[1] - c0[1]];
+}
+
+// Helper: build a per-slice lasso mask cropped via interaction_bbox, resampled nearest.
+// Takes world-space polygon points (from freehand lasso), rasterizes in voxel ijk
+// on the slice plane of `pane`, fills via even-odd, then crops to minimal bbox
+// and returns { mask (Uint8Array cropped), bbox } for the interactive-segment payload.
+export function buildLassoCroppedMask(pane: CinePane, polygonWorld: Point3[]): { mask: Uint8Array; bbox: [[number, number], [number, number], [number, number]] } | null {
+  const ctVolume = _currentCtVolumeId ? cache.getVolume(_currentCtVolumeId) : undefined;
+  if (!ctVolume?.imageData || polygonWorld.length < 3) return null;
+  const [dimX, dimY, dimZ] = ctVolume.imageData.getDimensions() as [number, number, number];
+  const axis = _sliceAxisForPane(pane);
+  const ijkPoints = polygonWorld.map((w) => {
+    const ijk = ctVolume.imageData.worldToIndex(w).map((v: number) => Math.round(v)) as [number, number, number];
+    return ijk;
+  });
+  // Determine slice index (common k for this pane) and collect 2D coords
+  const sliceIdx = axis === 0 ? ijkPoints[0][0] : axis === 1 ? ijkPoints[0][1] : ijkPoints[0][2];
+  const pts2d: Array<[number, number]> = ijkPoints.map((ijk) => axis === 2 ? [ijk[0], ijk[1]] : axis === 0 ? [ijk[1], ijk[2]] : [ijk[0], ijk[2]]);
+  let minA = Infinity, maxA = -Infinity, minB = Infinity, maxB = -Infinity;
+  for (const [a, b] of pts2d) { minA = Math.min(minA, a); maxA = Math.max(maxA, a); minB = Math.min(minB, b); maxB = Math.max(maxB, b); }
+  minA = Math.max(0, Math.floor(minA)); maxA = Math.min((axis === 2 ? dimX : axis === 0 ? dimY : dimX) - 1, Math.ceil(maxA));
+  minB = Math.max(0, Math.floor(minB)); maxB = Math.min((axis === 2 ? dimY : axis === 0 ? dimZ : dimZ) - 1, Math.ceil(maxB));
+  const w = maxA - minA + 1, h = maxB - minB + 1;
+  if (w <= 0 || h <= 0) return null;
+  // Even-odd fill via scanline
+  const mask2d = new Uint8Array(w * h);
+  const pointInPoly = (x: number, y: number) => {
+    let inside = false;
+    for (let i = 0, j = pts2d.length - 1; i < pts2d.length; j = i++) {
+      const xi = pts2d[i][0], yi = pts2d[i][1], xj = pts2d[j][0], yj = pts2d[j][1];
+      const intersect = ((yi > y) !== (yj > y)) && (x < (xj - xi) * (y - yi) / (yj - yi) + xi);
+      if (intersect) inside = !inside;
+    }
+    return inside;
+  };
+  for (let b = minB; b <= maxB; b++) for (let a = minA; a <= maxA; a++) if (pointInPoly(a + 0.5, b + 0.5)) mask2d[(a - minA) + (b - minB) * w] = 1;
+  // Build cropped 3D mask of size w x h x 1 placed at sliceIdx
+  const bbox: [[number, number], [number, number], [number, number]] = axis === 2 ? [[minA, maxA + 1], [minB, maxB + 1], [sliceIdx, sliceIdx + 1]] : axis === 0 ? [[sliceIdx, sliceIdx + 1], [minA, maxA + 1], [minB, maxB + 1]] : [[minA, maxA + 1], [sliceIdx, sliceIdx + 1], [minB, maxB + 1]];
+  // For cropped transport we send the 2D slice itself as flat mask; server pastes via bbox.
+  // Resampled nearest: bbox already aligns to voxel grid, no interpolation needed.
+  return { mask: mask2d, bbox };
+}
+
+export function buildScribbleCroppedMask(pane: CinePane, strokeWorld: Point3[], radiusVox: number = 1): { mask: Uint8Array; bbox: [[number, number], [number, number], [number, number]] } | null {
+  const ctVolume = _currentCtVolumeId ? cache.getVolume(_currentCtVolumeId) : undefined;
+  if (!ctVolume?.imageData || strokeWorld.length < 1) return null;
+  const [dimX, dimY, dimZ] = ctVolume.imageData.getDimensions() as [number, number, number];
+  const axis = _sliceAxisForPane(pane);
+  const ijkPoints = strokeWorld.map((w) => ctVolume.imageData.worldToIndex(w).map((v: number) => Math.round(v)) as [number, number, number]);
+  const sliceIdx = axis === 0 ? ijkPoints[0][0] : axis === 1 ? ijkPoints[0][1] : ijkPoints[0][2];
+  const pts2d: Array<[number, number]> = ijkPoints.map((ijk) => axis === 2 ? [ijk[0], ijk[1]] : axis === 0 ? [ijk[1], ijk[2]] : [ijk[0], ijk[2]]);
+  let minA = Infinity, maxA = -Infinity, minB = Infinity, maxB = -Infinity;
+  for (const [a, b] of pts2d) { minA = Math.min(minA, a - radiusVox); maxA = Math.max(maxA, a + radiusVox); minB = Math.min(minB, b - radiusVox); maxB = Math.max(maxB, b + radiusVox); }
+  minA = Math.max(0, Math.floor(minA)); maxA = Math.min((axis === 2 ? dimX : axis === 0 ? dimY : dimX) - 1, Math.ceil(maxA));
+  minB = Math.max(0, Math.floor(minB)); maxB = Math.min((axis === 2 ? dimY : axis === 0 ? dimZ : dimZ) - 1, Math.ceil(maxB));
+  const w = maxA - minA + 1, h = maxB - minB + 1;
+  if (w <= 0 || h <= 0) return null;
+  // nnInteractive Agent rasterizes scribbles 2 px wide. A 1-voxel radius
+  // gives the nearest digital equivalent while avoiding our old ~5-voxel
+  // diameter stroke, which was substantially wider than the reference UI.
+  const rasterized = rasterizeScribbleStroke(pts2d, minA, minB, maxA, maxB, radiusVox);
+  if (!rasterized) return null;
+  const mask2d = rasterized.mask;
+  const bbox: [[number, number], [number, number], [number, number]] = axis === 2 ? [[minA, maxA + 1], [minB, maxB + 1], [sliceIdx, sliceIdx + 1]] : axis === 0 ? [[sliceIdx, sliceIdx + 1], [minA, maxA + 1], [minB, maxB + 1]] : [[minA, maxA + 1], [sliceIdx, sliceIdx + 1], [minB, maxB + 1]];
+  return { mask: mask2d, bbox };
 }
 
 // ---------------------------------------------------------------------------
@@ -2552,6 +3409,11 @@ export function setZoom(zoomValue: number){
       }
     })
 }
+// Keep the assistant's zoom action and the keyboard controls on the same
+// viewer-wide bounds used by the original toolbar contract.
+export const MIN_ZOOM = 0.2;
+export const MAX_ZOOM = 8;
+
 export function zoomToCursor(
   viewportId: string,
   canvasPos: [number, number],
@@ -2787,11 +3649,35 @@ export function pickSliceAnchorAtClientPoint(
 // organ. Returns null until the segmentation volume is available.
 let _organCentroids: Record<number, [number, number, number]> | null = null;
 
+// Shared between the segments list and brush locking. A viewer edit invalidates
+// this once; repeated scope changes then reuse the same full-labelmap pass.
+let _presentSegmentIndices: Set<number> | null = null;
+let _presentSegmentIndicesVolume: unknown = null;
+
+export function getPresentSegmentIndices(): Set<number> | null {
+  const volume = cache.getVolume(segmentationId);
+  const vm = volume?.voxelManager;
+  if (!volume || !vm) return null;
+  if (_presentSegmentIndices && _presentSegmentIndicesVolume === volume) return new Set(_presentSegmentIndices);
+  let data: ArrayLike<number> | undefined;
+  try { data = vm.getCompleteScalarDataArray?.(); } catch { return null; }
+  if (!data) return null;
+  const labels = new Set<number>([0]);
+  for (let i = 0; i < data.length; i++) {
+    const value = Number(data[i]);
+    if (Number.isFinite(value) && value >= 0) labels.add(value);
+  }
+  _presentSegmentIndices = labels;
+  _presentSegmentIndicesVolume = volume;
+  return new Set(labels);
+}
+
 export function getOrganCentroids(): Record<number, [number, number, number]> | null {
     if (_organCentroids) return _organCentroids;
     const volume = cache.getVolume(segmentationId);
     const vm = volume?.voxelManager;
     if (!volume || !vm) return null;
+    if (volume.loadStatus?.loaded === false) return null;
 
     const [dimX, dimY] = vm.dimensions;
     const sliceSize = dimX * dimY;
@@ -3294,8 +4180,12 @@ export function runDualScribbleFill(
 // "smart-fill-stack always wins" undo ordering wrong (see _lastFillEditTime
 // / _lastBrushEditTime below).
 let _dispatchingOwnEdit = false;
+let _nativeHistoryReplay = false;
+let _nativeEditCount = 0;
+let _nativeHistoryOverflowed = false;
 
-function _notifySegmentationChanged() {
+function _notifySegmentationChanged(segmentIndex: number | null | undefined = _activeEditSegment) {
+  const eventSegmentIndex = segmentIndex === null ? undefined : segmentIndex;
   _dispatchingOwnEdit = true;
   try {
     // This is what BrushTool's own strategies call after painting — it invalidates the
@@ -3307,12 +4197,12 @@ function _notifySegmentationChanged() {
     segmentation.triggerSegmentationEvents.triggerSegmentationDataModified(
       segmentationId,
       undefined,
-      _activeEditSegment
+      eventSegmentIndex
     );
   } catch {
     eventTarget.dispatchEvent(
       new CustomEvent(csToolsEnums.Events.SEGMENTATION_DATA_MODIFIED, {
-        detail: { segmentationId, segmentIndex: _activeEditSegment },
+        detail: { segmentationId, segmentIndex: eventSegmentIndex },
       })
     );
   }
@@ -3329,7 +4219,14 @@ function _notifySegmentationChanged() {
 // meaning it didn't come from _notifySegmentationChanged / our own edit
 // paths). See _pushFillHistory below for the matching _lastFillEditTime.
 eventTarget.addEventListener(csToolsEnums.Events.SEGMENTATION_DATA_MODIFIED, () => {
-  if (!_dispatchingOwnEdit) _lastBrushEditTime = Date.now();
+  _organCentroids = null;
+  _presentSegmentIndices = null;
+  _presentSegmentIndicesVolume = null;
+  if (!_dispatchingOwnEdit && !_nativeHistoryReplay) {
+    _lastBrushEditTime = Date.now();
+    _nativeEditCount += 1;
+    if (_nativeEditCount > csCoreUtils.HistoryMemo.DefaultHistoryMemo.size) _nativeHistoryOverflowed = true;
+  }
 });
 
 // ============================================================================
@@ -3340,6 +4237,8 @@ eventTarget.addEventListener(csToolsEnums.Events.SEGMENTATION_DATA_MODIFIED, () 
 type FillHistoryEntry = { undo: () => void; redo: () => void };
 let _fillHistory: FillHistoryEntry[] = [];
 let _fillHistoryIndex = -1;
+const MAX_FILL_HISTORY = 50;
+let _fillHistoryOverflowed = false;
 
 // Recency trackers so undoMaskEdit/redoMaskEdit can pick whichever of the
 // two history mechanisms (this _fillHistory stack, used by smart fill,
@@ -3354,6 +4253,10 @@ let _lastBrushEditTime = 0;
 function _pushFillHistory(entry: FillHistoryEntry) {
   _fillHistory = _fillHistory.slice(0, _fillHistoryIndex + 1);
   _fillHistory.push(entry);
+  if (_fillHistory.length > MAX_FILL_HISTORY) {
+    _fillHistory.shift();
+    _fillHistoryOverflowed = true;
+  }
   _fillHistoryIndex = _fillHistory.length - 1;
   _lastFillEditTime = Date.now();
 }
@@ -3382,6 +4285,21 @@ export function redoSmartFill(): boolean {
 
 export function canUndoSmartFill(): boolean { return _fillHistoryIndex >= 0; }
 export function canRedoSmartFill(): boolean { return _fillHistoryIndex + 1 < _fillHistory.length; }
+
+/** Clear both case-scoped undo stores when a viewer case is replaced. */
+export function resetMaskEditHistory() {
+  _fillHistory = [];
+  _fillHistoryIndex = -1;
+  _fillHistoryOverflowed = false;
+  _nativeEditCount = 0;
+  _nativeHistoryOverflowed = false;
+  _lastFillEditTime = 0;
+  _lastBrushEditTime = 0;
+  const memo = csCoreUtils.HistoryMemo.DefaultHistoryMemo;
+  // The size setter clears the ring and counters; keep its configured capacity.
+  const historySize = memo.size;
+  memo.size = historySize;
+}
 
 // ============================================================================
 // SECTION: Canvas / Voxel Coordinate Helpers
@@ -6015,19 +6933,10 @@ export function buildMaskFilter(area: MaskingArea, ids: number[]): MaskFilter {
 // all; inside/outside-segment(s) mirrors what maskFilter does for other tools.
 function _applyBrushLockState(activeIndex: number, unlockedIds: number[] | "all") {
   try {
-    const volume = cache.getVolume(segmentationId);
-    const vm = volume?.voxelManager as any;
-    if (!volume || !vm) return;
-    let data: ArrayLike<number> | undefined;
-    try { data = vm.getCompleteScalarDataArray?.(); } catch { /* fall through */ }
-
     let maxSeen = 0;
-    if (data && data.length) {
-      for (let i = 0; i < data.length; i++) {
-        const v = data[i];
-        if (typeof v === "number" && v > maxSeen) maxSeen = v;
-      }
-    }
+    const present = getPresentSegmentIndices();
+    if (!present) return;
+    for (const value of present) if (value > maxSeen) maxSeen = value;
 
     const upper = Math.max(maxSeen, _lastColorLUT?.length ?? 0, activeIndex);
     const unlockedSet = unlockedIds === "all" ? null : new Set(unlockedIds);
@@ -6084,11 +6993,11 @@ export function deleteSegmentEverywhere(segmentIndex: number): { changedVoxels: 
   if (!changes.length) return { changedVoxels: 0 };
   for (const c of changes) vm.setAtIJK(c.i, c.j, c.k, 0);
   _pushFillHistory({
-    undo: () => { for (const c of changes) vm.setAtIJK(c.i, c.j, c.k, segmentIndex); _notifySegmentationChanged(); },
-    redo: () => { for (const c of changes) vm.setAtIJK(c.i, c.j, c.k, 0); _notifySegmentationChanged(); },
+    undo: () => { for (const c of changes) vm.setAtIJK(c.i, c.j, c.k, segmentIndex); _notifySegmentationChanged(segmentIndex); },
+    redo: () => { for (const c of changes) vm.setAtIJK(c.i, c.j, c.k, 0); _notifySegmentationChanged(segmentIndex); },
   });
   if (_activeEditSegment === segmentIndex) _activeEditSegment = 0;
-  _notifySegmentationChanged();
+  _notifySegmentationChanged(segmentIndex);
   return { changedVoxels: changes.length };
 }
 
@@ -6124,7 +7033,11 @@ export function setBrushMaskingScope(scope: number[] | "all") {
 let _brushStrokeSnapshot: ArrayLike<number> | null = null;
 
 // Call when a brush/eraser stroke starts (pointerdown on a pane while brush/eraser is active).
-export function beginBrushMaskGuard() {
+export function beginBrushMaskGuard(area?: MaskingArea) {
+  if (area === "everywhere" || (!area && _brushUnlockedScope === "all")) {
+    _brushStrokeSnapshot = null;
+    return;
+  }
   const volume = cache.getVolume(segmentationId);
   const vm = volume?.voxelManager as any;
   if (!volume || !vm) { _brushStrokeSnapshot = null; return; }
@@ -6174,11 +7087,13 @@ export function endBrushMaskGuard(area: MaskingArea, ids: number[]) {
   const [dimX, dimY, dimZ] = vm.dimensions;
   const sliceSize = dimX * dimY;
   const filter = buildSnapshotMaskFilter(area, ids, snapshot, dimX, dimY);
+  let current: ArrayLike<number> | undefined;
+  try { current = vm.getCompleteScalarDataArray?.(); } catch { /* use voxel reads below */ }
   let reverted = 0;
   for (let k = 0; k < dimZ; k++) for (let j = 0; j < dimY; j++) for (let i = 0; i < dimX; i++) {
     const idx = i + j * dimX + k * sliceSize;
     const before = snapshot[idx];
-    const after = vm.getAtIJK(i, j, k);
+    const after = current ? current[idx] : vm.getAtIJK(i, j, k);
     if (after !== before && !filter(i, j, k)) {
       vm.setAtIJK(i, j, k, before);
       reverted++;

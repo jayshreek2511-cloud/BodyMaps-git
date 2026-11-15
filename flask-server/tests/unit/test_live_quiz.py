@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import asyncio
+import os
 import sys
 import zipfile
 from datetime import datetime, timedelta, timezone
@@ -11,7 +12,7 @@ import nibabel as nib
 import numpy as np
 import pytest
 from flask import Flask
-from websockets.asyncio.client import connect
+from websockets.asyncio.client import connect as _connect
 from websockets.asyncio.server import serve
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -21,11 +22,17 @@ import services.live_room_store as live_room_store_module
 from services.live_quiz import QUIZ_PACK_ID, consistency_for
 from services.live_room_store import LiveRoomError, LiveRoomStore, RoomUnauthorized
 from live_rooms_ws import LiveRoomWebSocketService
+import live_rooms_ws
 
 
 class AlwaysAllow:
     def allow(self, *_args, **_kwargs):
         return True
+
+
+def connect(*args, **kwargs):
+    kwargs.setdefault("additional_headers", {"Cookie": "bm_session=quiz-test-session"})
+    return _connect(*args, **kwargs)
 
 
 class Clock:
@@ -37,7 +44,8 @@ class Clock:
 
 
 @pytest.fixture
-def quiz_store(tmp_path: Path):
+def quiz_store(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(live_rooms_ws.auth_store, "resolve_session", lambda token: {"id": "test-user"} if token == "quiz-test-session" else None)
     pants = tmp_path / "pants"
     image_dir = pants / "image_only" / "PanTS_00000035"
     mask_dir = pants / "mask_only" / "PanTS_00000035"
@@ -92,7 +100,8 @@ def test_quiz_creation_hashes_one_time_host_claim_and_keeps_review_default(quiz_
     assert metadata["quiz_pack_id"] == QUIZ_PACK_ID
     assert room_key not in stored and host_claim not in stored
     assert len(stored["key_hash"]) == len(stored["quiz_host_claim_hash"]) == 64
-    assert (room_dir / "quiz_answers.json").stat().st_mode & 0o777 == 0o600
+    if os.name != "nt":
+        assert (room_dir / "quiz_answers.json").stat().st_mode & 0o777 == 0o600
     host_id, resume, is_host = store.resolve_participant_identity(
         metadata["room_id"], room_key, host_claim=host_claim
     )

@@ -8,17 +8,6 @@
      (src/components/AIAssistant/AISidebar.css) and by the content shift below,
      so the CT views sit flush against the panel with no overlap. */
   --vp-ai-width: 400px;
-  /* Declared here (not just inside .annotation-open) so the property has a
-     transition defined in BOTH states — opening AND closing the segments
-     panel animates the viewport's width smoothly instead of the
-     padding-right jumping straight from 0 to ~320px (or back) the instant
-     the annotation-open class toggles. Matches .vp-stage's own
-     margin-top transition below so the ribbon opening and the panel
-     opening read as one coordinated resize instead of two different
-     speeds.
-   */
-  padding-right: 0px;
-  transition: padding-right 0.2s ease;
   box-sizing: border-box;
 }
 
@@ -33,14 +22,6 @@
    instead of floating over the canvas. When open, push the whole grid down by
    the ribbon's height via padding on the outer container. --atb-ribbon-h is
    defined in AnnotationToolbar.css and tracks the ribbon's actual height. */
-.VisualizationPage.annotation-open {
-  /* The root is a flex column (.vp-topbar and .vp-stage as siblings); the
-     fixed-position ribbon anchors via `top: var(--vp-topbar-h)` in
-     AnnotationToolbar.css, so only .vp-stage (not the topbar) needs pushing
-     down to make room for it. */
-  padding-right: var(--atb-segpanel-w, 320px);
-}
-
 .VisualizationPage.annotation-open .vp-stage {
   /* Shrinks automatically (flex: 1 1 auto, overflow:hidden) by the
      ribbon+panel height plus 10px breathing room below. */
@@ -446,8 +427,8 @@
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 12px 14px;
-  padding: 12px 20px;
+  gap: 8px;
+  padding: 8px 16px;
   background: rgba(14, 15, 18, 0.92);
   backdrop-filter: blur(18px) saturate(140%);
   -webkit-backdrop-filter: blur(18px) saturate(140%);
@@ -469,10 +450,6 @@
 .VisualizationPage.annotation-open .vp-topbar {
   background: rgba(12, 13, 16, 0.6);
   border-bottom-color: rgba(255, 255, 255, 0.05);
-}
-
-.VisualizationPage.annotation-open .vp-topbar .vp-tool:not(.vp-tool--active) {
-  opacity: 0.5;
 }
 
 /* Shaded volume-rendering target: Cornerstone owns the canvas inside. */
@@ -726,6 +703,45 @@
   height: 36px;
 }
 
+.vp-topbar .vp-tb-divider { margin: 0 3px; }
+
+.vp-topbar .vp-tool--named {
+  width: auto;
+  padding: 0 10px;
+  gap: 7px;
+}
+
+.vp-tool__label {
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.vp-tool__ai-icon {
+  font-family: var(--vp-mono);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.vp-save-feedback {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 270px;
+  color: var(--vp-text-muted);
+  font-size: 12px;
+}
+
+.vp-save-feedback.is-error { color: #f6adad; }
+.vp-save-feedback button {
+  padding: 5px 8px;
+  border: 1px solid var(--vp-border-strong);
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
 .vp-topbar .vp-tool__tip {
   top: calc(100% + 8px);
   bottom: auto;
@@ -804,7 +820,8 @@
   transition: opacity 0.12s, transform 0.12s;
 }
 
-.vp-tool:hover .vp-tool__tip {
+.vp-tool:hover .vp-tool__tip,
+.vp-tool:focus-visible .vp-tool__tip {
   opacity: 1;
   transform: translateX(-50%) scale(1);
 }
@@ -955,6 +972,15 @@
   flex: 1 1 auto;
 }
 
+/* Full words ("Brightness", "Contrast") and real numbers ("L 40 HU"): give every row the same two columns. */
+.vp-flyout--adjust .vp-tb-slider__label {
+  min-width: 68px;
+}
+
+.vp-flyout--adjust .vp-tb-slider__val {
+  min-width: 62px;
+}
+
 .vp-flyout--adjust__actions {
   display: flex;
   gap: 6px;
@@ -1039,6 +1065,27 @@
   --pane-accent: #6ea8fe;
 }
 
+/* Focused pane, MPR grid only (see useFocusedPane). Slice stepping, cine,
+   reference lines and the brush preview all act on whichever pane the reader
+   last touched, and the 1px accent ring above is far too quiet to answer
+   "which one was that?" — so focus gets a heavier ring plus a full-brightness
+   orientation label. Nothing is drawn over the anatomy itself. */
+.vp-pane--focused {
+  box-shadow:
+    inset 0 0 0 2px var(--pane-accent, transparent),
+    inset 0 0 0 3px rgba(8, 9, 11, 0.6);
+}
+
+.vp-pane--focused::after {
+  color: #fff;
+}
+
+.vp-pane--focused::before {
+  top: 10px;
+  width: 4px;
+  height: 18px;
+}
+
 /* Solid fill so the fullscreen 3D overlay (viewMode "3d") never shows the MPR
    grid bleeding through while the mesh/volume view is still initializing. */
 .vp-pane--render,
@@ -1046,11 +1093,9 @@
   background: var(--vp-bg, #08090b);
 }
 
-/* "Hover to identify" active: a distinct cursor hints the pane now reports the
-   organ under the pointer instead of just navigating. */
-.vp-pane--hover-identify {
-  cursor: help;
-}
+/* "Hover to identify" — its cursor lives with the rest of the pointer rules,
+   near the bottom of the file, so the single-pointer cascade reads in one
+   place. */
 
 /* ---- Per-pane slice scrollbar + "current/total" caption (bottom right) ---- */
 /* A horizontal <input type="range"> rotated into a vertical scrollbar pinned to the
@@ -1175,24 +1220,21 @@
 .vp-loading {
   position: fixed;
   inset: 0;
-  z-index: 45;
-  /* above the empty viewports, below the gear/home chrome (z-50) */
+  /* Above the topbar and floating gear (both z-55): this class doubles as the
+     fatal dicomError screen, and no toolbar control should stay clickable over
+     a viewer that has no volume. The error screen carries its own Retry/Back
+     buttons. Full-screen modals (200) and the annotate-HD overlay (900) still win. */
+  z-index: 60;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
   gap: 40px;
+  /* Side gutter so a long load-failure message never runs to the screen edges. */
+  padding: 0 16px;
+  box-sizing: border-box;
   background: var(--vp-bg, #08090b);
   font-family: var(--vp-font);
-}
-
-.vp-spinner {
-  width: 34px;
-  height: 34px;
-  border-radius: 50%;
-  border: 3px solid rgba(255, 255, 255, 0.12);
-  border-top-color: rgba(255, 255, 255, 0.7);
-  animation: vp-spin 0.8s linear infinite;
 }
 
 @keyframes vp-spin {
@@ -1207,6 +1249,41 @@
   letter-spacing: 0.14em;
   text-transform: uppercase;
   color: var(--vp-text-dim, rgba(255, 255, 255, 0.5));
+}
+
+/* Ids are case sensitive, so the caption shows them as they are written. */
+.vp-loading__id {
+  text-transform: none;
+  letter-spacing: 0.04em;
+}
+
+/* Full sentences (the load-failure screen) read as ordinary text, not as the
+   spaced-out caps of the loading caption. */
+.vp-loading__text--message {
+  font-family: var(--vp-font);
+  font-size: 15px;
+  line-height: 1.5;
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--vp-text, rgba(255, 255, 255, 0.92));
+}
+
+/* Way out of a slow or stuck load: the overlay covers the whole toolbar. */
+.vp-loading__back {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 0 12px;
+  font-family: var(--vp-font);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--vp-text-dim);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.vp-loading__back:hover {
+  color: var(--vp-text);
 }
 
 /* Measured-ETA progress bar shown under the loading spinner while a case's volume
@@ -1249,15 +1326,19 @@
   overflow: hidden;
 }
 
+/* Full width, scaled down to the downloaded fraction (set inline), so the
+   bar grows with a transform instead of animating its layout width. */
 .vp-progress__fill {
+  width: 100%;
   height: 100%;
   border-radius: 99px;
   background: var(--vp-accent, #6ea8fe);
-  transition: width 0.3s ease;
+  transform-origin: left center;
+  transition: transform 0.3s ease;
 }
 
 .vp-progress__fill.is-finalizing {
-  width: 100%;
+  transform: none;
   animation: vp-pulse 1s ease-in-out infinite;
 }
 
@@ -1785,8 +1866,37 @@
   box-shadow: 0 12px 50px rgba(0, 0, 0, 0.55);
 }
 
-.vp-pane--edit-cursor {
-  cursor: crosshair;
+/* ============================================================================
+   One pointer, one truth (site-fixes U13 / §6).
+
+   Every interactive pane — axial, sagittal, coronal and the 3D render — draws
+   exactly ONE pointer: the browser cursor, replaced here by a single
+   hand-drawn glyph. The competing "aim" visuals that used to sit next to it
+   are gone:
+
+     • the Cornerstone crosshair reticle is already disabled while a pointer
+       tool owns the mouse (releasePrimaryMouseTools / setActiveMaskEditTool /
+       setActiveMaskEditTool's callers), so it can no longer lay a second "+"
+       across the pane under the prompt tools;
+     • the old `.vp-pane--edit-cursor:hover svg.svg-layer { opacity: 0 }` hack
+       is deleted. It hid the whole annotation layer — measurements and
+       reference lines included — and only in the hovered pane, which is why
+       the duplicate kept flickering back.
+
+   The glyph is a thin "+" with a dark halo, so it stays legible on black air
+   and on bright bone alike, and it is
+   small enough to read as a pointer rather than an overlay. Hotspot is the
+   centre of the gap (10 10): the click point is exactly where the arms meet.
+   ============================================================================ */
+.vp-pane {
+  cursor: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='20' height='20'%3E%3Cg stroke='%2308090b' stroke-width='4' stroke-linecap='round' opacity='0.9'%3E%3Cline x1='10' y1='1.5' x2='10' y2='18.5'/%3E%3Cline x1='1.5' y1='10' x2='18.5' y2='10'/%3E%3C/g%3E%3Cg stroke='%236fd3ff' stroke-width='1.75' stroke-linecap='round'%3E%3Cline x1='10' y1='1.5' x2='10' y2='18.5'/%3E%3Cline x1='1.5' y1='10' x2='18.5' y2='10'/%3E%3C/g%3E%3C/svg%3E") 10 10, crosshair !important;
+}
+
+/* "Hover to identify" active: the pane now reports the organ under the pointer
+   instead of navigating, and `help` is the one signal that says so. Declared
+   after the pointer rule above so it wins the cascade. */
+.vp-pane--hover-identify {
+  cursor: help;
 }
 
 .vp-edit__method-grid {
@@ -1893,3 +2003,134 @@
     transform: rotate(360deg);
   }
 }
+.vp-pane--busy, .vp-pane--busy * {
+  cursor: progress !important;
+  pointer-events: none !important;
+}
+
+/* ── AI prompt tools: sticky-tool UX ────────────────────────────────────
+   Small non-blocking indicators shown while an AI prompt tool is armed:
+   • .vp-ai-busy-pill  — inference in flight (replaces the old cursor-only
+     progress affordance; the pane cursor stays as-is).
+   • .vp-ai-toast      — transient success confirmation, auto-dismisses
+     after ~1.8s (errors still use the full GuidedStepModal). */
+.vp-ai-busy-pill {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 640;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 18px;
+  border-radius: 999px;
+  background: rgba(17, 18, 22, 0.88);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #fff;
+  font-family: "Space Grotesk", system-ui, sans-serif;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+  /* Was `none` back when the pill was read-only. It now carries the run's Stop
+     button, so it has to accept the pointer — the button re-enables its own
+     hit-testing anyway, but leaving the parent inert would look broken. */
+  pointer-events: auto;
+  animation: vp-ai-pill-in 140ms ease-out;
+}
+
+.vp-ai-busy-pill__dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--jhu-blue-accent, #68ACE5);
+  animation: vp-ai-pill-pulse 0.9s ease-in-out infinite;
+}
+
+.vp-ai-busy-pill__label {
+  white-space: nowrap;
+}
+
+/* Stop — the only live control while a run is in flight. Deliberately small
+   and low-key: the pill sits over the scan, and most runs finish quickly. */
+.vp-ai-busy-pill__stop {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: 2px;
+  height: 24px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(255, 255, 255, 0.1);
+  color: #fff;
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.vp-ai-busy-pill__stop:hover {
+  background: rgba(255, 255, 255, 0.2);
+  border-color: rgba(255, 255, 255, 0.34);
+}
+
+.vp-ai-busy-pill__kbd {
+  font-family: var(--vp-mono, ui-monospace, monospace);
+  font-size: 9.5px;
+  letter-spacing: 0.04em;
+  color: rgba(255, 255, 255, 0.55);
+}
+
+@keyframes vp-ai-pill-pulse {
+  0%, 100% { opacity: 0.35; transform: scale(0.85); }
+  50% { opacity: 1; transform: scale(1.1); }
+}
+
+@keyframes vp-ai-pill-in {
+  from { opacity: 0; transform: translate(-50%, -50%) scale(0.96); }
+  to { opacity: 1; transform: translate(-50%, -50%) scale(1); }
+}
+
+.vp-ai-toast {
+  position: fixed;
+  bottom: 28px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 640;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 16px;
+  border-radius: 10px;
+  background: rgba(17, 18, 22, 0.92);
+  border: 1px solid rgba(104, 172, 229, 0.45);
+  color: #fff;
+  font-family: "Space Grotesk", system-ui, sans-serif;
+  font-size: 12.5px;
+  font-weight: 600;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+  pointer-events: none;
+  animation: vp-ai-toast-in 160ms ease-out;
+}
+
+.vp-ai-toast svg {
+  color: var(--jhu-blue-accent, #68ACE5);
+}
+
+.vp-ai-toast--notice {
+  border-color: rgba(245, 183, 69, 0.55);
+  color: #ffe5ac;
+}
+
+@keyframes vp-ai-toast-in {
+  from { opacity: 0; transform: translateX(-50%) translateY(8px); }
+  to { opacity: 1; transform: translateX(-50%) translateY(0); }
+}
+
+/* (Removed) TASK-002's `.vp-pane--edit-cursor:hover svg.svg-layer { opacity: 0 }`.
+   The reticle it was aiming at is disabled at the tool-group level while a
+   pointer tool is armed, and blanking the layer also blanked measurements and
+   reference lines in the hovered pane only. See "One pointer, one truth". */

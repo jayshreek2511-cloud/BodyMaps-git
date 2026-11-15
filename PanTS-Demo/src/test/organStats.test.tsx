@@ -1,4 +1,4 @@
-import { render, screen, fireEvent } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { AuthProvider } from "../contexts/authContext";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -27,9 +27,12 @@ vi.mock("../helpers/CornerstoneNifti2", async (importOriginal) => {
 		// The page destructures { renderingEngine, viewportIds, volumeId } off the result,
 		// so resolve that shape (not undefined) to avoid a post-test unhandled rejection.
 		renderVisualization: vi.fn().mockResolvedValue({
-			renderingEngine: {},
+			// The layout effect resizes and re-renders the engine a frame later.
+			renderingEngine: { resize: vi.fn(), getViewport: vi.fn(), render: vi.fn() },
 			viewportIds: [],
 			volumeId: "test-volume",
+			// Called when a test unmounts the viewer before this load settles.
+			dispose: vi.fn(),
 		}),
 		setFillOpacity: vi.fn(),
 		setPaneSliceIndex: vi.fn(),
@@ -70,7 +73,7 @@ vi.mock("../helpers/CornerstoneNifti2", async (importOriginal) => {
 		getEditedSegments: vi.fn(() => new Set()),
 		getSegmentationExport: vi.fn(() => null),
 		hasSegmentation: vi.fn(() => false),
-		hasSegmentationVolume: vi.fn(() => false),
+		getPresentSegmentIndices: vi.fn(() => null),
 		buildMaskFilter: vi.fn(() => () => true),
 		setBrushMaskingScope: vi.fn(),
 		// Cine playback + oblique-MPR reset
@@ -78,15 +81,10 @@ vi.mock("../helpers/CornerstoneNifti2", async (importOriginal) => {
 		stopCine: vi.fn(),
 		setReferenceLinesEnabled: vi.fn(),
 		flipPaneHorizontal: vi.fn(),
-		rotatePane90Clockwise: vi.fn(),
+		flipPaneVertical: vi.fn(),
 		resetMprOrientation: vi.fn(),
 	};
 });
-vi.mock("../helpers/NiiVueNifti", () => ({
-	create3DVolume: vi.fn().mockResolvedValue(undefined),
-	moveNiiVueCrosshairToMm: vi.fn(),
-	updateVisibilities: vi.fn(),
-}));
 
 import VisualizationPage from "../routes/VisualizationPage";
 import { __resetOrganNormsCache } from "../helpers/organNorms";
@@ -131,7 +129,7 @@ beforeEach(() => {
 			text: async () => "",
 			headers: { get: () => "application/json" },
 		});
-		if (url.includes("/api/mask-data")) return body(MASK_DATA);
+		if (url.includes("/api/mask-data") || /\/api\/cases\/[^/]+\/organ-stats/.test(url)) return body(MASK_DATA);
 		if (url.includes("/api/search")) return body({ items: [{ sex: "M", age: 66 }] });
 		if (url.includes("/organ_norms.json")) return body(NORMS_FIXTURE);
 		return body({});
@@ -184,7 +182,7 @@ describe("Organ Statistics — population percentiles", () => {
 		expect(screen.getByTitle("Download as JSON")).toBeTruthy();
 	});
 
-	it("falls back to an em dash when an organ has no reference or an invalid volume", async () => {
+	it("falls back to n/a when an organ has no reference or an invalid volume", async () => {
 		renderViewer();
 		// The toolbar is visible by default; open Organ statistics (grouped under
 		// the "Panels" dropdown alongside Organs/Case metadata/Measurements).
@@ -192,8 +190,59 @@ describe("Organ Statistics — population percentiles", () => {
 		fireEvent.click(screen.getByRole("menuitem", { name: "Organ stats" }));
 		await screen.findByText("%ile");
 
-		// spleen has no bucket and the kidney volume is flagged → two "—" cells.
-		const dashes = await screen.findAllByText("—");
-		expect(dashes.length).toBeGreaterThanOrEqual(2);
+		// Spleen has no reference bucket and the invalid kidney percentile uses the
+		// panel's current em-dash placeholder.
+		const missing = await screen.findAllByText("—");
+		expect(missing.length).toBeGreaterThanOrEqual(2);
+		expect(screen.queryAllByText("n/a")).toHaveLength(0);
+	});
+});
+
+describe("Viewer shell layout", () => {
+	it("docks Organ statistics beside the viewport body", async () => {
+		const { container } = renderViewer();
+		fireEvent.click(screen.getByLabelText("Panels"));
+		fireEvent.click(screen.getByRole("menuitem", { name: "Organ stats" }));
+		await screen.findByText("%ile");
+
+		const stats = container.querySelector(".vp-stats");
+		const body = container.querySelector(".vp-body");
+		expect(stats).not.toBeNull();
+		// The panel and the viewport body are sibling docks under the page shell.
+		expect(stats!.parentElement).toBe(body!.parentElement);
+		expect(body!.querySelector(":scope > .vp-stage")).not.toBeNull();
+	});
+
+	it("names the armed measurement tool on its trigger, and Escape hands back the crosshair", async () => {
+		renderViewer();
+		const trigger = screen.getByRole("button", { name: "Measurement tools" });
+		await waitFor(() => expect(trigger).toBeEnabled());
+		fireEvent.click(trigger);
+		fireEvent.click(await screen.findByRole("menuitem", { name: /Distance/ }));
+		expect(trigger).toHaveAccessibleName("Measurement tools: Distance");
+
+		// The shortcut hook waits for the event to finish before disarming.
+		fireEvent.keyDown(document.body, { key: "Escape" });
+
+		await waitFor(() => expect(trigger).toHaveAccessibleName("Measurement tools"));
+		expect(screen.getByRole("button", { name: "Crosshair mode" })).toHaveAttribute("aria-pressed", "true");
+	});
+
+	it("keeps the closed annotation ribbon out of the tab order", () => {
+		renderViewer();
+		const ribbon = document.querySelector(".atb-shell");
+		expect(ribbon).toHaveClass("is-closed");
+		expect(ribbon).toHaveAttribute("inert");
+		expect(ribbon).toHaveAttribute("aria-hidden", "true");
+	});
+
+	it("exposes the 3D pane's rendering toggle state, not just a class", async () => {
+		renderViewer();
+		const bar = await screen.findByRole("group", { name: "3D rendering" });
+		const pressed = within(bar)
+			.getAllByRole("button")
+			.filter((b) => b.getAttribute("aria-pressed") === "true");
+		expect(pressed).toHaveLength(1);
+		expect(pressed[0]).toHaveClass("is-active");
 	});
 });

@@ -20,6 +20,7 @@ from api.auth_blueprint import auth_blueprint
 from api.oauth_blueprint import init_oauth, oauth_blueprint
 from api.admin_blueprint import admin_blueprint
 from api.analytics_blueprint import analytics_blueprint
+from api.access_policy import install_access_policy
 from models.base import db
 from models.combined_labels import CombinedLabels
 from models.engine import get_engine
@@ -65,6 +66,19 @@ def create_app():
         except ValueError:
             hops = 1
         app.wsgi_app = ProxyFix(app.wsgi_app, x_for=hops, x_proto=1, x_host=1)
+    else:
+        # A deploy that forgets TRUST_PROXY fails quietly, not loudly: every
+        # request behind nginx keys rate limits on the proxy's own address (one
+        # shared 120/min analytics bucket for the whole site) and geolocates
+        # every visitor to the server. Warn once at boot so it is visible in
+        # the gunicorn log instead of surfacing as silently dropped analytics.
+        print(
+            "[boot] TRUST_PROXY is not set. If this server sits behind a "
+            "reverse proxy (nginx), set TRUST_PROXY=true and TRUST_PROXY_HOPS "
+            "to your proxy depth or rate limiting and analytics geo/IP data "
+            "will use the proxy's address for every visitor.",
+            flush=True,
+        )
 
     app.register_blueprint(api_blueprint, url_prefix=f'{Constants.BASE_PATH}/api')
     app.register_blueprint(education_blueprint, url_prefix=f'{Constants.BASE_PATH}/api')
@@ -73,8 +87,18 @@ def create_app():
     app.register_blueprint(oauth_blueprint, url_prefix=f'{Constants.BASE_PATH}/api')
     app.register_blueprint(admin_blueprint, url_prefix=f'{Constants.BASE_PATH}/api')
     app.register_blueprint(analytics_blueprint, url_prefix=f'{Constants.BASE_PATH}/api')
+    install_access_policy(app, api_prefix=f"{Constants.BASE_PATH.rstrip('/')}/api")
 
     app.config['MAX_CONTENT_LENGTH'] = 2 * 1024 * 1024 * 1024  # 2 GB, for overcoming size limits in file uploads
+
+    # Watch the dataset mount in the background so a hung network mount makes dataset routes
+    # answer 503 at once instead of parking every gunicorn thread on it (services/mount_health.py).
+    # Inert when no dataset path is configured; MOUNT_GUARD=0 switches it off.
+    try:
+        from services.mount_health import start_monitor
+        start_monitor()
+    except Exception as e:
+        print(f"[boot] mount monitor not started: {e}")
 
     # Signs the Flask session cookie, which Authlib uses to carry the OAuth
     # `state` (CSRF) between the redirect and the callback. In production this
@@ -104,7 +128,7 @@ def create_app():
     # it, and job.user_id is NOT NULL with an FK), then import any pre-DB
     # job.json, then fail jobs orphaned by the restart.
     try:
-        from services import auth_store, job_store
+        from services import auth_store, job_store, plan_store
         auth_store.ensure_system_user()
         imported = job_store.import_legacy_job_json(Constants.SESSIONS_DIR_NAME)
         if imported:
@@ -112,6 +136,9 @@ def create_app():
         reaped = job_store.reap_orphaned_jobs()
         if reaped:
             print(f"[boot] reaped {reaped} orphaned inference job(s)")
+        reaped_usage = plan_store.reap_orphaned_usage_events()
+        if reaped_usage:
+            print(f"[boot] reaped {reaped_usage} orphaned usage event(s)")
         # Accounts whose 30-day grace period elapsed while the server was up (or
         # down) are removed for good here. Boot is the only trigger for now — a
         # long-running server won't purge until its next restart, which is fine:
@@ -143,11 +170,22 @@ def create_app():
     # that's not allowlisted makes every API call fail with "Failed to fetch".
     allowed_origins = [
         o.strip() for o in os.environ.get(
-            "ALLOWED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"
+            "ALLOWED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173,http://localhost:5174,http://127.0.0.1:5174,http://localhost:5175,http://127.0.0.1:5175"
         ).split(",")
         if o.strip()
     ]
-    CORS(app, resources={r"/*": {"origins": allowed_origins}}, supports_credentials=True)
+    # expose_headers: response headers a cross-origin fetch may READ (the
+    # browser hides everything beyond the CORS safelist otherwise). The
+    # interactive-segment client needs X-Prompt-Session to know whether the
+    # mask it got back is session-scoped; X-Mask-Voxels rides along since
+    # it's the same endpoint's metadata. Only matters for the split-origin
+    # dev setup — production serves same-origin through nginx.
+    CORS(
+        app,
+        resources={r"/*": {"origins": allowed_origins}},
+        supports_credentials=True,
+        expose_headers=["X-Prompt-Session", "X-Mask-Voxels", "X-Changed-Bbox"],
+    )
 
     return app
 
@@ -183,7 +221,7 @@ if __name__ == "__main__":
         port=5001,
         application=app,
         use_debugger=True,
-        use_reloader=True,
+        use_reloader=False,
         extra_files=find_watch_files(),
         ssl_context=ssl_context,
         # One request must never block the rest: a first-time 3D mesh bake or

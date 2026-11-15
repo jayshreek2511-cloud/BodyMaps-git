@@ -1,3 +1,4 @@
+import { useEffect, useRef } from "react";
 import NumberSliderField from "../NumberSliderField";
 import { MenuColumn, MenuRow, MenuDivider } from "../viewer/FlyoutPrimitives";
 import type { LevelTraceOperation } from "../../helpers/CornerstoneNifti2";
@@ -7,6 +8,11 @@ interface Props {
 	onOperationChange: (op: LevelTraceOperation) => void;
 	toleranceHu: number;
 	onToleranceChange: (hu: number) => void;
+	/** MRI is not in Hounsfield units: the page passes the scan's own unit text and range. */
+	unit?: string;
+	min?: number;
+	max?: number;
+	step?: number;
 	/** Closes just this settings flyout — level tracing stays equipped
 	 *  (it's a live-commit "equip and use" tool, same family as the brush),
 	 *  so picking a mode should collapse the settings panel and drop the
@@ -35,14 +41,22 @@ const MAX_SENSITIVITY_HU = 300;
 // settings flyout collapses immediately after, the same way every other
 // one-shot Apply does, except level tracing stays equipped so the very
 // next click on the canvas traces with the picked mode.
-export default function LevelTracingFlyout({ operation, onOperationChange, toleranceHu, onToleranceChange, onCloseSettings }: Props) {
+export default function LevelTracingFlyout({ operation, onOperationChange, toleranceHu, onToleranceChange, onCloseSettings, unit = "HU", min = MIN_SENSITIVITY_HU, max = MAX_SENSITIVITY_HU, step = 5 }: Props) {
+	const closeTimerRef = useRef<number | null>(null);
+	useEffect(() => () => {
+		if (closeTimerRef.current != null) window.clearTimeout(closeTimerRef.current);
+	}, []);
 	// Same brief "let the pick read as picked" beat Scissors' operation
 	// rows use before their settings flyout collapses — closing instantly
 	// made the mode change feel like it happened by accident rather than
 	// as a deliberate result of the click.
 	const pick = (op: LevelTraceOperation) => {
 		onOperationChange(op);
-		window.setTimeout(() => onCloseSettings?.(), 260);
+		if (closeTimerRef.current != null) window.clearTimeout(closeTimerRef.current);
+		closeTimerRef.current = window.setTimeout(() => {
+			closeTimerRef.current = null;
+			onCloseSettings?.();
+		}, 260);
 	};
 
 	return (
@@ -51,11 +65,11 @@ export default function LevelTracingFlyout({ operation, onOperationChange, toler
 				label="Sensitivity"
 				value={toleranceHu}
 				onChange={onToleranceChange}
-				min={MIN_SENSITIVITY_HU}
-				max={MAX_SENSITIVITY_HU}
-				step={5}
-				unit="HU"
-				ariaLabel="Level tracing sensitivity — higher traces a wider range of intensities around the cursor"
+				min={min}
+				max={max}
+				step={step}
+				unit={unit}
+				ariaLabel="Level tracing sensitivity: higher values trace a wider range of intensities around the cursor"
 			/>
 			<MenuDivider />
 			<MenuColumn>

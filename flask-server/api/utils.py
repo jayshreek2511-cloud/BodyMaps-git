@@ -1,5 +1,3 @@
-from werkzeug.datastructures import MultiDict, FileStorage
-from werkzeug.utils import secure_filename
 from flask import Blueprint, send_file, make_response, request, jsonify
 from services.nifti_processor import NiftiProcessor
 from services.session_manager import generate_uuid
@@ -8,10 +6,13 @@ from services.case_quality import load_case_quality_manifest, merge_case_quality
 from services.manufacturer_normalization import canonicalize_manufacturer
 from services.site_normalization import split_site_codes
 from services import cancerverse_catalog as cv_catalog
+from services import abdomenatlas_catalog as at_catalog
 from models.application_session import ApplicationSession
 from models.combined_labels import CombinedLabels
 from models.base import db
 from constants import Constants
+from services.label_scheme import PANTS_LABELS, VIEWER_IDS, viewer_labelmap_path
+from services import shared_annotations
 
 
 from io import BytesIO
@@ -41,6 +42,7 @@ last_session_check = datetime.now()
 progress_tracker = {}
 
 CV_SORT_OFFSET = 100_000_000   # keeps CancerVerse ids after PanTS ids when sorting by id
+AT_SORT_OFFSET = 200_000_000   # and AbdomenAtlas ids after CancerVerse ids
 
 def id_is_training(index):
     return index < 9000
@@ -70,21 +72,35 @@ def get_cancerverse_id(index):
         raise ValueError("Invalid case id: numeric value expected")
     return "CV_" + index_str.zfill(8)
 
+def get_abdomenatlas_id(index):
+    """BDMAP_%08d id from a numeric index (accepts an optional 'BDMAP_' prefix)."""
+    return at_catalog.abdomenatlas_id(index)
+
+
 def get_dataset_from_case_id(case_str):
-    """Dispatch on the id prefix: 'CancerVerse' for CV ids, else 'PanTS'."""
-    return "CancerVerse" if str(case_str).strip().upper().startswith("CV") else "PanTS"
+    """Dispatch on the id prefix: 'CancerVerse' for CV ids, 'AbdomenAtlas' for BDMAP ids, else 'PanTS'."""
+    prefix = str(case_str).strip().upper()
+    if prefix.startswith("CV"):
+        return "CancerVerse"
+    if prefix.startswith("BDMAP"):
+        return "AbdomenAtlas"
+    return "PanTS"
 
 def get_folder_id(case_id):
     """Canonical on-disk folder id for either dataset from an incoming request id."""
-    if get_dataset_from_case_id(case_id) == "CancerVerse":
+    dataset = get_dataset_from_case_id(case_id)
+    if dataset == "CancerVerse":
         return get_cancerverse_id(case_id)
+    if dataset == "AbdomenAtlas":
+        return get_abdomenatlas_id(case_id)
     return get_panTS_id(case_id)
 
 def get_case_nifti_paths(case_id):
     """Resolve the CT / mask / low-res paths for a case, dispatching on dataset.
 
-    CancerVerse is CT-only (no masks yet), so ``mask`` is None and
-    ``masks_available`` is False for CV cases.
+    CancerVerse has no organ masks, only tumor masks for the scans with an annotated tumor
+    (built into the overlay), so for CV cases ``mask`` is that file or None and
+    ``masks_available`` says which.
     """
     dataset = get_dataset_from_case_id(case_id)
     if dataset == "CancerVerse":
@@ -98,13 +114,27 @@ def get_case_nifti_paths(case_id):
             lowres = f"{Constants.CANCERVERSE_OVERLAY_PATH}/lowres/image_only/{folder}/ct_lowres.nii.gz"
         else:
             lowres = f"{Constants.CANCERVERSE_LOWRES_PATH}/image_only/{folder}/ct_lowres.nii.gz"
+        mask = cv_catalog.resolve_mask_path(folder, Constants.CANCERVERSE_OVERLAY_PATH)
         return {
             "dataset": dataset,
             "folder_id": folder,
             "image": image,
             "lowres_image": lowres,
-            "mask": None,
-            "masks_available": False,
+            "mask": mask,
+            "masks_available": mask is not None,
+        }
+    if dataset == "AbdomenAtlas":
+        folder = get_abdomenatlas_id(case_id)
+        image = at_catalog.resolve_ct_path(folder, Constants.ABDOMENATLAS_PATH)
+        mask = at_catalog.resolve_mask_path(folder, Constants.ABDOMENATLAS_OVERLAY_PATH)
+        overlay = Constants.ABDOMENATLAS_OVERLAY_PATH
+        return {
+            "dataset": dataset,
+            "folder_id": folder,
+            "image": image,
+            "lowres_image": os.path.join(overlay, "lowres", "image_only", folder, "ct_lowres.nii.gz") if overlay else "",
+            "mask": mask,
+            "masks_available": mask is not None,
         }
     folder = get_panTS_id(case_id)
     pants_lowres = os.environ.get("PANTS_LOWRES_PATH", "/home/visitor/pants_lowres")
@@ -137,22 +167,6 @@ def organname_to_name(filename):
     name = filename.replace(".nii.gz", "").replace("_", " ")
     return name.title()
 
-def create_nifti_multi_dict(seg_filenames: list[str], segmentation_path: str):
-    
-    nifti_multi_dict = MultiDict()
-    for filename in seg_filenames:
-        safe_name = secure_filename(filename)
-        if not safe_name or safe_name != filename:
-            continue
-        path = os.path.join(segmentation_path, safe_name)
-        
-        with open(path, 'rb') as file_stream:
-            file_storage = FileStorage(stream=BytesIO(file_stream.read()), filename=safe_name, content_type='application/gzip')
-            nifti_multi_dict.add(key=safe_name, value=file_storage)
-    
-    return nifti_multi_dict
-
-
 def get_mask_data_internal(id, fallback=False):
     """Retrieve or compute organ metadata from NIfTI and mask paths for a session."""
     try:
@@ -161,25 +175,16 @@ def get_mask_data_internal(id, fallback=False):
         main_nifti_path = os.path.join(Constants.PANTS_PATH, "image_only", pants_id, Constants.MAIN_NIFTI_FILENAME)
         combined_labels_path = os.path.join(Constants.PANTS_PATH, "mask_only", pants_id, Constants.COMBINED_LABELS_NIFTI_FILENAME)
         print(f"[INFO] Processing NIFTI for id {id}")
-        organ_intensities = None
-        
-        organ_intensities_path = os.path.join(Constants.PANTS_PATH, "mask_only", pants_id, Constants.ORGAN_INTENSITIES_FILENAME)
-        
-        nifti_processor = NiftiProcessor(main_nifti_path, combined_labels_path)
-        if not os.path.exists(organ_intensities_path) or not os.path.exists(combined_labels_path):
-            segmentation_path = os.path.join(Constants.PANTS_PATH, "mask_only", pants_id, "segmentations")
-            seg_filenames = os.listdir(segmentation_path)
-            
-            print(f"[INFO] Creating organ intesities at {organ_intensities_path} for id {id}")
-            
-            nifti_multi_dict = create_nifti_multi_dict(seg_filenames, segmentation_path)
-            combined_labels, organ_intensities = nifti_processor.combine_labels(seg_filenames, nifti_multi_dict, save=False)
 
-            with open(organ_intensities_path, "w") as f:
-                json.dump(organ_intensities, f)
-        with open(organ_intensities_path, "r") as f:
-            organ_intensities = json.load(f)
-        
+        # The mask is read in viewer ids, so the organ table is fixed: the organs a
+        # PanTS mask can hold, at their viewer ids. A per-case organ_intensities.json
+        # is never used, because its ids followed the order of the segmentations/
+        # directory listing, not the mask's own numbering.
+        organ_intensities = {key: VIEWER_IDS[key] for key in PANTS_LABELS.values()}
+        # An annotator's shared correction (already in viewer ids) replaces the original for every reader,
+        # so the organ statistics must be measured from it too.
+        shared_mask = shared_annotations.existing_shared_mask(pants_id)
+        nifti_processor = NiftiProcessor(main_nifti_path, shared_mask or viewer_labelmap_path(combined_labels_path))
         nifti_processor.set_organ_intensities(organ_intensities)
         organ_metadata = nifti_processor.calculate_metrics()
         organ_metadata = clean_nan(organ_metadata)
@@ -188,7 +193,7 @@ def get_mask_data_internal(id, fallback=False):
 
     except Exception as e:
         print(f"[ERROR] get_mask_data_internal: {e}")
-        return {"error": str(e)}
+        return {"error": "Organ statistics are temporarily unavailable."}
 
 
 def get_session_mask_data(session_id, job):
@@ -211,26 +216,8 @@ def get_session_mask_data(session_id, job):
     _get_inference_job lives in api_blueprint.py and importing it back here
     would be circular (api_blueprint already does `from .utils import *`).
     """
-    from services.auto_segmentor import (
-        _EPAI_TO_VIEWER, _ATLASNET_TO_VIEWER, _SUPREM_TO_VIEWER,
-        _MEDIA_AGENTIC_ORGANS_TO_VIEWER, _MEDIA_AGENTIC_VERTEBRAE_TO_VIEWER,
-        _LESIONSEG_TO_VIEWER, _VIEWER_LABELS,
-    )
-    # _VIEWER_LABELS is {name: viewer_int}; the *_TO_VIEWER maps are
-    # {model_raw_label_int: viewer_int}. calculate_metrics() needs
-    # {name: model_raw_label_int} -- it indexes the combined-labels volume
-    # (which stores the model's own raw ints) directly by that value, so the
-    # viewer_int is only useful here as the join key back to a readable name.
-    _viewer_int_to_name = {v: k for k, v in _VIEWER_LABELS.items()}
-
-    model_to_viewer_map = {
-        "ePAI": _EPAI_TO_VIEWER,
-        "Atlas-Net": _ATLASNET_TO_VIEWER,
-        "SuPreM": _SUPREM_TO_VIEWER,
-        "MedIA-Agentic-Organs": _MEDIA_AGENTIC_ORGANS_TO_VIEWER,
-        "MedIA-Agentic-Vertebrae": _MEDIA_AGENTIC_VERTEBRAE_TO_VIEWER,
-        "LesionSegmenter": _LESIONSEG_TO_VIEWER,
-    }
+    from services.auto_segmentor import MODEL_TO_VIEWER
+    from services.label_scheme import VIEWER_LABELS
 
     try:
         if not job:
@@ -244,7 +231,7 @@ def get_session_mask_data(session_id, job):
         if not ct_path or not output_mask_dir or not model:
             return {"error": "Completed job is missing ct_path, output_mask_dir, or model"}
 
-        viewer_map = model_to_viewer_map.get(model)
+        viewer_map = MODEL_TO_VIEWER.get(model)
         if viewer_map is None:
             return {"error": f"No organ label map known for model {model!r}"}
 
@@ -252,16 +239,16 @@ def get_session_mask_data(session_id, job):
         if not os.path.exists(ct_path) or not os.path.exists(combined_labels_path):
             return {"error": "Session output files are missing on disk"}
 
-        # Multiple raw labels can share one viewer name (e.g. ePAI's three
-        # lesion subtypes all report as "pancreatic_lesion"); later entries
-        # win, same as every other place in this codebase that inverts one of
-        # these maps. Good enough to show real per-organ stats instead of
-        # nothing; not a fix for that pre-existing many-to-one collapse.
+        # _remap_combined_labels rewrote this mask into viewer ids when the
+        # model finished, so each organ is read at the viewer id the model's
+        # map sends it to, never at the model's own number. Raw classes that
+        # share an id (ePAI's three pancreatic lesion subtypes) are one organ
+        # in the mask as well.
         organ_intensities = {}
-        for model_label_val, viewer_int in viewer_map.items():
-            name = _viewer_int_to_name.get(viewer_int)
-            if name:
-                organ_intensities[name] = model_label_val
+        for viewer_id in sorted(set(viewer_map.values())):
+            meta = VIEWER_LABELS.get(viewer_id)
+            if meta:
+                organ_intensities[meta["key"]] = viewer_id
 
         nifti_processor = NiftiProcessor(ct_path, combined_labels_path, organ_intensities)
         organ_metadata = nifti_processor.calculate_metrics()
@@ -552,6 +539,8 @@ def get_pdac_staging(clabel_id):
         main_nifti_path = f"{Constants.PANTS_PATH}/image_only/{get_panTS_id(clabel_id)}/{Constants.MAIN_NIFTI_FILENAME}"
         combined_labels_path = f"{Constants.PANTS_PATH}/mask_only/{get_panTS_id(clabel_id)}/{Constants.COMBINED_LABELS_NIFTI_FILENAME}"
         
+        # The shared correction, when an annotator saved one, is the mask everyone is shown.
+        combined_labels_path = shared_annotations.existing_shared_mask(get_panTS_id(clabel_id)) or combined_labels_path
         nifti_processor = NiftiProcessor(main_nifti_path, combined_labels_path)
         staging_result = nifti_processor.calculate_pdac_sma_staging()
 
@@ -631,7 +620,7 @@ async def store_files(combined_labels_id):
     download(image_url, image_path)
 
     # labels
-    for label in list(Constants.PREDEFINED_LABELS.values()):
+    for label in list(PANTS_LABELS.values()):
         mask_url = f"https://huggingface.co/datasets/BodyMaps/iPanTSMini/resolve/main/mask_only/{get_panTS_id(combined_labels_id)}/segmentations/{label}.nii.gz"
         mask_path = f"{Constants.PANTS_PATH}/mask_only/{get_panTS_id(combined_labels_id)}/segmentations/{label}.nii.gz"
         download(mask_url, mask_path)
@@ -743,7 +732,7 @@ def _norm_cols(df_raw: pd.DataFrame) -> pd.DataFrame:
     df = df_raw.copy()
 
     # ---- Case ID ----
-    case_cols = ["PanTS ID", "PanTS_ID", "CancerVerse ID", "case_id", "id", "case", "CaseID"]
+    case_cols = ["PanTS ID", "PanTS_ID", "CancerVerse ID", "BDMAP ID", "case_id", "id", "case", "CaseID"]
     def _first_nonempty(row, cols):
         for c in cols:
             if c in row.index and pd.notna(row[c]) and str(row[c]).strip():
@@ -945,8 +934,12 @@ def _case_key(row) -> int:
     if not s: return 0
     m = re.search(r"(\d+)", str(s))
     n = int(m.group(1)) if m else 0
-    # CancerVerse sorts after every PanTS id (otherwise PanTS 12 and CV 12 would interleave).
-    return n + CV_SORT_OFFSET if get_dataset_from_case_id(s) == "CancerVerse" else n
+    # CancerVerse sorts after every PanTS id and AbdomenAtlas after CancerVerse (otherwise PanTS 12,
+    # CV 12 and BDMAP 12 would interleave).
+    dataset = get_dataset_from_case_id(s)
+    if dataset == "CancerVerse":
+        return n + CV_SORT_OFFSET
+    return n + AT_SORT_OFFSET if dataset == "AbdomenAtlas" else n
 
 def _parse_3tuple_from_row(row, name_candidates: List[str]) -> List[Optional[float]]:
     # 3 個獨立欄
@@ -1089,27 +1082,49 @@ if CANCERVERSE_META_FILE:
         print(f"[WARN] Could not load CancerVerse metadata: {_cv_err}")
         DF_CV = None
 
-# The sort/rank helper columns are derived row by row (seconds for ~34k rows). Do that once
+# AbdomenAtlas metadata (third dataset), the same way: the CSV is rewritten into the PanTS columns
+# (at_catalog.normalize_metadata) and goes through the same _norm_cols. Optional too: with no CSV
+# (ABDOMENATLAS_META_FILE, or <ABDOMENATLAS_PATH>/AbdomenAtlas3.0MiniWithMeta.csv) DF_AT stays None.
+ABDOMENATLAS_META_FILE = at_catalog.resolve_metadata_file(
+    Constants.ABDOMENATLAS_META_FILE, Constants.ABDOMENATLAS_PATH
+)
+DF_AT = None
+if ABDOMENATLAS_META_FILE:
+    try:
+        DF_AT = merge_case_quality(
+            _norm_cols(at_catalog.normalize_metadata(pd.read_csv(ABDOMENATLAS_META_FILE, low_memory=False))),
+            _CASE_QUALITY,
+        )
+    except Exception as _at_err:
+        print(f"[WARN] Could not load AbdomenAtlas metadata: {_at_err}")
+        DF_AT = None
+
+# The sort/rank helper columns are derived row by row (seconds for ~43k rows). Do that once
 # here: /search used to redo it on every request (about 5 s for PanTS alone).
 if len(DF):
     DF = ensure_sort_cols(DF)
 if DF_CV is not None and len(DF_CV):
     DF_CV = ensure_sort_cols(DF_CV)
+if DF_AT is not None and len(DF_AT):
+    DF_AT = ensure_sort_cols(DF_AT)
 
-# One catalog for users: PanTS first, then CancerVerse.
-DF_ALL = pd.concat([DF, DF_CV], ignore_index=True) if DF_CV is not None else DF
+# One catalog for users: PanTS first, then CancerVerse, then AbdomenAtlas.
+_ALL_FRAMES = [frame for frame in (DF, DF_CV, DF_AT) if frame is not None]
+DF_ALL = pd.concat(_ALL_FRAMES, ignore_index=True) if len(_ALL_FRAMES) > 1 else DF
 
 def select_dataset_df() -> pd.DataFrame:
     """Base DataFrame for search, facets and random.
 
     Users do not choose a dataset: the default (and 'all'/'both') is the combined catalog.
-    ?dataset=pants or ?dataset=cancerverse still narrows it for API clients.
+    ?dataset=pants, ?dataset=cancerverse or ?dataset=abdomenatlas still narrows it for API clients.
     """
     ds = (request.args.get("dataset") or "").strip().lower()
     if ds == "pants":
         return DF
     if ds in ("cancerverse", "cv"):
         return DF_CV if DF_CV is not None else DF.iloc[0:0]
+    if ds in ("abdomenatlas", "atlas", "bdmap"):
+        return DF_AT if DF_AT is not None else DF.iloc[0:0]
     return DF_ALL
 
 def _is_number(text: str) -> bool:
@@ -1126,9 +1141,9 @@ def _exact_case_mask(df: pd.DataFrame, cid: str) -> pd.Series:
         is_pants = (df["__dataset"] == "PanTS") if "__dataset" in df.columns else True
         return (nums == n) & is_pants
     norm = cid.upper()
-    m = re.fullmatch(r"(CV|PANTS)_?(\d+)", norm)
+    m = re.fullmatch(r"(CV|PANTS|BDMAP)_?(\d+)", norm)
     if m:
-        norm = ("CV_" if m.group(1) == "CV" else "PANTS_") + m.group(2).zfill(8)
+        norm = m.group(1) + "_" + m.group(2).zfill(8)
     return s.str.upper() == norm
 
 
@@ -1394,3 +1409,8 @@ def row_to_item(row: pd.Series) -> Dict[str, Any]:
         "shape_sum":   _nan2none(row.get("__shape_sum")),
         "complete":    bool(row.get("__complete")) if "__complete" in row else None,
     }
+
+
+# Catalog startup/reload, not request-time scans or general search ranking.
+from services.showcase import refresh_showcase
+refresh_showcase(DF)

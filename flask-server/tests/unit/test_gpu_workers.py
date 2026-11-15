@@ -1047,3 +1047,120 @@ def test_another_healthy_worker_is_used_when_the_best_one_just_failed(monkeypatc
     assert gpu_workers.acquire_host() == "w2"  # w1 ranked first but is cooling down now
     assert gpu_workers._busy_hosts == {"w2"}
     gpu_workers.release_host("w2")
+
+
+@pytest.mark.parametrize("workers_enabled", [False, True])
+@pytest.mark.parametrize("inference_fails", [False, True])
+def test_direct_suprem_queues_only_inference_and_records_local_host(
+    monkeypatch, tmp_path, workers_enabled, inference_fails
+):
+    from contextlib import contextmanager
+
+    if workers_enabled:
+        _enable(monkeypatch)
+    monkeypatch.setenv("SUPREM_USE_DIRECT_PYTHON", "true")
+    monkeypatch.setenv("SUPREM_SRC_PATH", str(tmp_path / "source"))
+    monkeypatch.setattr(auto_segmentor, "_stage_nifti_gz", lambda *a: None)
+    monkeypatch.setattr(auto_segmentor, "get_least_used_gpu", lambda: "0")
+    monkeypatch.setattr(gpu_workers, "_local_hostname", lambda: "web-host")
+    monkeypatch.setattr(gpu_workers, "run", lambda *a, **k: pytest.fail("direct SuPreM sent remote"))
+    auto_segmentor._thread_session.sid = "direct-suprem"
+    held = []
+    calls = []
+    notes = []
+
+    @contextmanager
+    def slot(cancelled):
+        assert cancelled is auto_segmentor._current_session_cancelled
+        held.append(True)
+        try:
+            yield
+        finally:
+            held.clear()
+
+    monkeypatch.setattr(auto_segmentor, "_local_gpu_slot", slot)
+    monkeypatch.setattr(auto_segmentor, "_note_run", lambda sid, host: notes.append((sid, host)))
+
+    def run(cmd, **kwargs):
+        from pathlib import Path
+
+        calls.append(cmd)
+        if len(calls) == 1:
+            assert bool(held) == workers_enabled
+            assert kwargs["env"]["CUDA_VISIBLE_DEVICES"] == "0"
+            assert notes == [("direct-suprem", "web-host")]
+            if inference_fails:
+                raise subprocess.CalledProcessError(1, cmd)
+            output = Path(cmd[cmd.index("--save_dir") + 1]) / "ct"
+            output.mkdir()
+            (output / "combined_labels.nii.gz").touch()
+        else:
+            assert not held, "CPU postprocessing must release the GPU slot"
+            assert cmd[1].endswith("postprocess_suprem.py")
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(auto_segmentor, "_tracked_run", run)
+    try:
+        if inference_fails:
+            with pytest.raises(RuntimeError, match="SuPreM inference failed"):
+                auto_segmentor._run_suprem_inference("input.nii.gz", str(tmp_path / "session"))
+            assert len(calls) == 1
+        else:
+            result = auto_segmentor._run_suprem_inference("input.nii.gz", str(tmp_path / "session"))
+            assert result == str(tmp_path / "session" / "suprem" / "outputs" / "ct")
+            assert len(calls) == 2
+        assert not held
+        assert notes == [("direct-suprem", "web-host")]
+    finally:
+        auto_segmentor._thread_session.sid = None
+
+
+# -- staged model input must survive the copy to a GPU worker ------------------
+
+def _copied_like_rsync_a(src_dir, dst_dir):
+    """What `rsync -a` does to a folder: symlinks stay symlinks, files are copied."""
+    import shutil
+    shutil.copytree(src_dir, dst_dir, symlinks=True)
+
+
+def test_staged_scan_outside_the_session_folder_reaches_the_worker(tmp_path):
+    # Pipeline layout: the scan sits one level above the folder that is synced.
+    scan = tmp_path / "ct.nii.gz"
+    scan.write_bytes(b"gzip-bytes")
+    stage = tmp_path / "pipeline" / "abc" / "segmentation" / "atlasnet" / "eval"
+    stage.mkdir(parents=True)
+    auto_segmentor._stage_nifti_gz(str(scan), str(stage / "CASE_ct_0000.nii.gz"))
+
+    worker_copy = tmp_path / "worker"
+    _copied_like_rsync_a(tmp_path / "pipeline" / "abc" / "segmentation", worker_copy)
+    scan.unlink()  # the worker has no access to the original scan either
+
+    staged = worker_copy / "atlasnet" / "eval" / "CASE_ct_0000.nii.gz"
+    assert not (stage / "CASE_ct_0000.nii.gz").is_symlink()
+    assert staged.read_bytes() == b"gzip-bytes"
+
+
+def test_staging_copies_when_the_scan_cannot_be_hard_linked(tmp_path, monkeypatch):
+    scan = tmp_path / "ct.nii.gz"
+    scan.write_bytes(b"gzip-bytes")
+    dest = tmp_path / "stage" / "CASE_ct_0000.nii.gz"
+    dest.parent.mkdir()
+
+    def _refuse(*_a, **_k):
+        raise OSError("Invalid cross-device link")
+
+    monkeypatch.setattr(auto_segmentor.os, "link", _refuse)
+    auto_segmentor._stage_nifti_gz(str(scan), str(dest))
+
+    assert not dest.is_symlink()
+    assert dest.read_bytes() == b"gzip-bytes"
+
+
+def test_restaging_replaces_an_existing_staged_file(tmp_path):
+    scan = tmp_path / "ct.nii.gz"
+    scan.write_bytes(b"new")
+    dest = tmp_path / "CASE_ct_0000.nii.gz"
+    dest.write_bytes(b"old")
+    auto_segmentor._stage_nifti_gz(str(scan), str(dest))
+    assert dest.read_bytes() == b"new"
+    assert scan.read_bytes() == b"new"

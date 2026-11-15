@@ -48,6 +48,7 @@ from services.live_quiz import (
     public_question,
     reveal_for,
 )
+from services.label_scheme import viewer_labelmap_path
 from services.quiz_telemetry import QuizTelemetry
 
 try:  # Linux production path; tests on other platforms still keep thread safety.
@@ -196,11 +197,15 @@ def _atomic_json(path: Path, value: Any) -> None:
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temp_name, path)
-        directory_fd = os.open(path.parent, os.O_RDONLY)
-        try:
-            os.fsync(directory_fd)
-        finally:
-            os.close(directory_fd)
+        # Directory fsync makes the rename durable across power loss on POSIX,
+        # but Windows cannot open a directory this way. The file itself remains
+        # flushed and os.replace is atomic on the same volume.
+        if os.name != "nt":
+            directory_fd = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
     except Exception:
         try:
             os.unlink(temp_name)
@@ -295,7 +300,36 @@ class LiveRoomStore:
         metadata = self._recover_from_event_log(room_dir, metadata)
         if not allow_expired and parse_time(metadata["expires_at"]) <= self._now():
             raise RoomExpired("Room expired and was deleted")
+        if "source_mask_path" not in metadata and parse_time(metadata["expires_at"]) > self._now():
+            self._adopt_viewer_base_mask_locked(room_dir, metadata)
         return metadata
+
+    def _adopt_viewer_base_mask_locked(self, room_dir: Path, metadata: dict[str, Any]) -> None:
+        """Give a room made before rooms kept a viewer-id copy that copy, once.
+
+        Such a room's base_mask_path is the raw dataset mask, and its cached snapshot,
+        value map and exports were built from it, while the client numbers organs with
+        viewer ids. The steps run in an order that is safe to repeat: until the metadata
+        is written, the next load does the same work again.
+        """
+        raw_path = Path(metadata["base_mask_path"])
+        try:
+            viewer_mask = viewer_labelmap_path(raw_path)
+        except (OSError, ValueError) as exc:
+            logger.warning("Live Room kept its raw base mask room=%s error=%s", room_dir.name, exc)
+            return
+        base_mask = room_dir / "base_mask_viewer.nii.gz"
+        temporary = room_dir / ".base_mask_viewer.tmp.nii.gz"
+        shutil.copyfile(viewer_mask, temporary)
+        os.replace(temporary, base_mask)
+        base_mask.chmod(0o600)
+        (room_dir / "mask_snapshot.nii.gz").unlink(missing_ok=True)
+        self._invalidate_exports(room_dir)
+        metadata["source_mask_path"] = str(raw_path)
+        metadata["base_mask_path"] = str(base_mask)
+        metadata["mask_snapshot_seq"] = 0
+        metadata["mask_values_seq"] = -1
+        _atomic_json(room_dir / "metadata.json", metadata)
 
     def _recover_from_event_log(self, room_dir: Path, metadata: dict[str, Any]) -> dict[str, Any]:
         """Replay committed events if a process stopped between event fsync and JSON replace."""
@@ -672,6 +706,13 @@ class LiveRoomStore:
             quiz_pack_id = str(pack["pack_id"])
             host_claim = secrets.token_urlsafe(32)
         case_files = self._resolve_case(str(case_id), resolution)
+        # The room edits and serves the mask in the viewer's organ ids; the dataset
+        # numbers them differently. The quiz reveal keeps reading the raw mask
+        # (source_mask_path), because its pack names the raw lesion label.
+        try:
+            viewer_mask = viewer_labelmap_path(case_files.mask_path)
+        except Exception as exc:
+            raise LiveRoomError("Dataset segmentation could not be read") from exc
         room_id = str(uuid.uuid4())
         room_key = secrets.token_urlsafe(32)
         created = self._now()
@@ -686,7 +727,8 @@ class LiveRoomStore:
             "geometry_hash": case_files.geometry_hash,
             "dimensions": list(case_files.dimensions),
             "base_ct_path": str(case_files.ct_path),
-            "base_mask_path": str(case_files.mask_path),
+            "base_mask_path": "",
+            "source_mask_path": str(case_files.mask_path),
             "latest_seq": 0,
             "mask_snapshot_seq": 0,
             "mask_events_since_snapshot": 0,
@@ -711,6 +753,11 @@ class LiveRoomStore:
             "undone_event_ids": [],
         }
         with self._locked(room_id, require_exists=False) as room_dir:
+            # A copy in the room, so the room never depends on a shared cache file.
+            base_mask = room_dir / "base_mask_viewer.nii.gz"
+            shutil.copyfile(viewer_mask, base_mask)
+            base_mask.chmod(0o600)
+            metadata["base_mask_path"] = str(base_mask)
             _atomic_json(room_dir / "state.json", state)
             (room_dir / "events.jsonl").touch(mode=0o600)
             (room_dir / "events.jsonl").chmod(0o600)
@@ -860,7 +907,7 @@ class LiveRoomStore:
     @staticmethod
     def _require_quiz(metadata: dict[str, Any]) -> None:
         if metadata.get("mode", "review") != "quiz":
-            raise LiveRoomError("This Live Room is not a quiz")
+            raise LiveRoomError("This live room is not a quiz")
 
     @staticmethod
     def _require_host(metadata: dict[str, Any], participant_id: str, lease_id: str) -> None:
@@ -987,11 +1034,12 @@ class LiveRoomStore:
             after_append()
         _atomic_json(room_dir / "metadata.json", final_metadata)
         (room_dir / ".pending_event.json").unlink(missing_ok=True)
-        directory_fd = os.open(room_dir, os.O_RDONLY)
-        try:
-            os.fsync(directory_fd)
-        finally:
-            os.close(directory_fd)
+        if os.name != "nt":
+            directory_fd = os.open(room_dir, os.O_RDONLY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
         metadata.clear()
         metadata.update(final_metadata)
         event_ids.add(event_id)
@@ -2115,7 +2163,9 @@ class LiveRoomStore:
         path = room_dir / ("quiz_reveal_mask.nii.gz" if revealed else "quiz_blank_mask.nii.gz")
         if path.exists():
             return path
-        image = nib.load(str(metadata["base_mask_path"]))
+        # The pack's source_labels are raw dataset values. A room made before the
+        # viewer copy existed has only base_mask_path, and that one is raw.
+        image = nib.load(str(metadata.get("source_mask_path") or metadata["base_mask_path"]))
         source = np.asanyarray(image.dataobj)
         output_data = np.zeros(image.shape[:3], dtype=np.uint8)
         if revealed:
@@ -2253,7 +2303,10 @@ class LiveRoomStore:
                     total += length
                     matches = np.asarray(writers[start : start + length] == int(target["seq"]), dtype=np.bool_)
                     prior = historical_values[start : start + length]
-                    current = np.asarray(current_values[start : start + length], dtype=np.uint8)
+                    # Copy this range before the cache is replaced below. A view
+                    # would keep the Windows memmap open after ``del current_values``
+                    # and prevent os.replace from publishing the new cache file.
+                    current = np.array(current_values[start : start + length], dtype=np.uint8, copy=True)
                     changes = np.flatnonzero(
                         (matches[1:] != matches[:-1]) | (prior[1:] != prior[:-1]) | (current[1:] != current[:-1])
                     ) + 1

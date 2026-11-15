@@ -13,28 +13,50 @@ import {
 	IconCopy,
 	IconWaveSine,
 	IconCircleDashed,
+	IconPointer,
+	IconScribble,
+	IconPlayerStop,
+	IconX,
+	IconPin,
+	IconChevronDown,
+	IconArrowBackUp,
+	IconArrowForwardUp,
+	IconCloudUpload,
+  IconDeviceFloppy,
+	IconLoader,
+	IconSparkles,
 } from "@tabler/icons-react";
 import "./AnnotationToolbar.css";
 import NumberSliderField from "../NumberSliderField";
-import { FlyoutArrow, FlyoutPanel, MenuColumn, MenuRow, MenuDivider, useFlyout } from "./FlyoutPrimitives";
+import { FlyoutPanel, GrandchildRow, MenuColumn, MenuRow, MenuDivider, useFlyout } from "./FlyoutPrimitives";
 import type { GuidedFlowControls } from "../segmentation/SliceAnchorPickerUI";
-
-// sessionStorage keys: once the overview tour (or first-target hint) has
-// been seen, it won't auto-open again FOR THE REST OF THIS TAB SESSION.
-// Deliberately sessionStorage rather than localStorage — these are meant to
-// re-appear on every fresh page load/reload, not just once ever per browser.
-const OVERVIEW_WALKTHROUGH_SEEN_KEY = "mm_annotation_walkthrough_seen";
-// Guided-flow (Continue / Start over / Exit) explainer. Each guided tool
-// (Grow from Seeds, Copy across slices, Fill between slices, Islands) gets
-// its OWN "seen" flag — so seeing the explainer for one doesn't suppress it
-// for the others — even though several of them share the same wording.
-const GUIDED_HINT_SEEN_KEY_PREFIX = "mm_annotation_guided_hint_seen_";
+import StructurePicker, { type StructureOption } from "./StructurePicker";
+import AnnotationContext from "./AnnotationContext";
+import AnnotationOnboarding from "./AnnotationOnboarding";
+import { modelToolOffered, primeInteractiveLicense, useInteractiveCapabilities } from "../../helpers/viewer/interactiveAttribution";
+import RefineFlyout from "../segmentation/RefineFlyout";
+import {
+	AI_FLYOUT_OPTIONS,
+	CONTROL_INFO,
+	EDIT_SECTIONS,
+	TOOL_INFO,
+	ONBOARDING_STEPS,
+	hasCompletedOnboarding,
+	markOnboardingComplete,
+	revealOnboardingTargets,
+	resolveOnboardingTargets,
+	aiSlotCopy,
+	deriveToolbarState,
+	isAiTool,
+	toolbarLayout,
+	type EditTool,
+} from "./annotationToolbarState";
 
 export type PrimaryEditTool =
 	| "paint" | "erase" | "scissors" | "levelTracing"
 	| "margin" | "smoothing" | "islands" | "logicalOperators"
 	| "growFromSeeds" | "fillBetweenSlices" | "copyAcrossSlices" | "hollow"
-	| "pointSegment" | "boxSegment"
+	| "pointSegment" | "boxSegment" | "lassoSegment" | "scribbleSegment"
 	| null;
 export type ScissorsOperation = "eraseInside" | "eraseOutside" | "fillInside" | "fillOutside";
 export type ScissorsSliceCut = "unlimited" | "positive" | "negative" | "symmetric";
@@ -48,6 +70,7 @@ export interface ScissorsOptions {
 
 interface AnnotationToolbarProps {
 	open: boolean;
+	disabled?: boolean;
 	hasSegments: boolean;
 	hasActiveTarget: boolean;
 	activeTool: PrimaryEditTool;
@@ -60,10 +83,30 @@ interface AnnotationToolbarProps {
 	scissorsPointCount: number;
 	onScissorsCancel: () => void;
 
+	/** ± toggle for AI segment — true = negative / subtractive (maps to include_interaction:false) */
+	aiNegative?: boolean;
+	onAiNegativeChange?: (v: boolean) => void;
+	/** Refines the selected structure's current mask with nnInteractive. */
+	onRefineWithModel?: (signal: AbortSignal) => Promise<number>;
+
+	/** An AI prompt run is in flight. Keeps the run's Stop control live while
+	 *  every other ribbon control is disabled. */
+	aiRunBusy?: boolean;
+	/** Stops the in-flight AI run — aborts the request itself, it does not just
+	 *  stop waiting for it. Same effect as Esc while a run is up; the armed tool
+	 *  stays armed so the next click can go straight out. */
+	onAiCancelRun?: () => void;
+
 	/** Id of whatever class/organ is currently targeted. Not used for editing
 	 *  logic here — only watched so the ribbon can deselect the active tool
 	 *  when the target changes (see the reset effect below). */
 	targetKey: number | null;
+
+	/** Cancels/deselects the currently armed AI prompt tool (point/box/
+	 *  lasso/scribble) — same effect as pressing Esc. Rendered as an
+	 *  explicit ✕ button in the ribbon's AI controls so the sticky
+	 *  equip-and-use tool has a visible, mouse-driven way out. */
+	onAiCancel?: () => void;
 
 	// `onApplied`: one-shot tools (margin, smoothing, islands, logical
 	// operators, grow-from-seeds, hollow, ...) call this once their Apply
@@ -83,21 +126,85 @@ interface AnnotationToolbarProps {
 	 *  Crosshairs for the duration. */
 	onGuidedPickingChange?: (active: boolean) => void;
 
-	popupRef?: React.RefObject<HTMLDivElement | null>;
-	popupDragRef?: React.RefObject<HTMLDivElement | null>;
-	popupMinRef?: React.RefObject<HTMLButtonElement | null>;
-	sliceJumpRef?: React.RefObject<HTMLDivElement | null>;
+	// ------------------------------------------------------------------
+	// Level 1 history / save controls
+	// ------------------------------------------------------------------
+	/** Undo/redo/save are owned by VisualizationPage — the same handlers the
+	 *  main toolbar's own buttons call, threaded in rather than duplicated so
+	 *  the ribbon can never drift out of sync with them (e.g. offering Undo
+	 *  when the parent says there's nothing to undo). */
+	onUndo: () => void;
+	onRedo: () => void;
+	onSave: () => void;
+	/** Names the Save button; a dataset scan's Save writes a file to the person's computer. */
+	saveLabel?: string;
+	saveStatus?: "idle" | "dirty" | "saving" | "saved" | "error";
+	saveError?: string;
+	onRetrySave?: () => void;
+	/** Only passed to approved annotators on a dataset scan: saves the edit as the one version every viewer
+	 *  sees (`onSave` then only writes a file to the person's own computer). */
+	onSaveShared?: () => void;
+	sharedSaveStatus?: "idle" | "saving" | "saved" | "error";
+	sharedSaveError?: string;
+	canUndo: boolean;
+	canRedo: boolean;
+	showHistory?: boolean;
+	isSaving: boolean;
 
-	/** The pencil/Annotate button in the main toolbar (VisualizationPage)
-	 *  that opens this ribbon. The ribbon itself renders as a centered
-	 *  popout regardless of where that button sits, but this ref lets it
-	 *  draw a small pointer arrow back up to the button — see the
-	 *  pointer-tracking effect below and .atb--horizontal__pointer. */
+	// ------------------------------------------------------------------
+	// Toolbar state machine inputs (see annotationToolbarState.ts)
+	// ------------------------------------------------------------------
+	/** Whether the currently targeted structure already contains mask voxels.
+	 *  Together with `hasActiveTarget` and `activeTool` this decides which of
+	 *  the four toolbar states renders — and therefore whether the AI slot
+	 *  reads "AI segment" or "AI refine", and whether Edit/Undo/Save are
+	 *  on the ribbon at all. */
+	hasTargetSegmentation: boolean;
+
+	// ------------------------------------------------------------------
+	// Structure picker
+	// ------------------------------------------------------------------
+	/** Present catalog organs and custom structures for the single target picker. */
+	structures: StructureOption[];
+	colors?: Record<number, string>;
+	activeStructureId: number | null;
+	onSelectStructure: (id: number | null) => void;
+	onCreateStructure?: (name: string, color: string) => StructureOption | null;
+	onRenameStructure?: (id: number, name: string) => boolean;
+	onColorChange?: (id: number, color: string) => void;
+	onDeleteStructure?: (id: number) => void;
+	showOnlyTargetMask?: boolean;
+	onShowOnlyTargetMaskChange?: (value: boolean) => void;
+	managedStructureIds?: readonly number[];
+	visibility?: Record<number, boolean>;
+	onToggleVisibility?: (id: number) => void;
+
+	/** Retained for caller compatibility; the toolbar is docked independently. */
 	anchorRef?: React.RefObject<HTMLElement | null>;
 
 }
 
-const TOOL_DEFS: Array<{ id: Exclude<PrimaryEditTool, null>; label: string; Icon: typeof IconBrush; description: string }> = [	
+type ToolbarIcon = typeof IconBrush | ((props: React.ComponentProps<typeof IconBrush>) => React.ReactNode);
+
+const BoxPromptIcon = ({ size = 24, stroke = 1.5, color = "currentColor", className, style }: React.ComponentProps<typeof IconBrush>) => (
+	<svg
+		width={size}
+		height={size}
+		viewBox="0 0 24 24"
+		fill="none"
+		stroke={color}
+		strokeWidth={stroke}
+		strokeLinecap="square"
+		strokeLinejoin="miter"
+		className={className}
+		style={style}
+		aria-hidden="true"
+	>
+		<rect x="4" y="5" width="16" height="14" fill="none" />
+	</svg>
+);
+
+export const TOOL_DEFS: Array<{ id: Exclude<PrimaryEditTool, null>; label: string; Icon: ToolbarIcon; description: string }> = [
 	{ id: "paint", label: "Brush", Icon: IconBrush, description: "Paint freehand with a round brush." },
 	{ id: "erase", label: "Erase", Icon: IconEraser, description: "Erase parts of a shape manually." },
 	{ id: "scissors", label: "Scissors", Icon: IconScissors, description: "Lasso tool using anchor points." },
@@ -110,6 +217,9 @@ const TOOL_DEFS: Array<{ id: Exclude<PrimaryEditTool, null>; label: string; Icon
 	{ id: "fillBetweenSlices", label: "Fill between slices", Icon: IconStack2, description: "Interpolate a class's shape between two annotated slices." },
 	{ id: "copyAcrossSlices", label: "Copy across slices", Icon: IconCopy, description: "Copy a class's shape from first to last slice." },
 	{ id: "hollow", label: "Hollow", Icon: IconCircleDashed, description: "Make the class hollow by replacing it with a uniform-thickness shell." },
+	{ id: "pointSegment", label: "Click to segment", Icon: IconPointer, description: "Click a point to propose a segment there." },
+	{ id: "boxSegment", label: "Box to segment", Icon: BoxPromptIcon, description: "Draw a box to propose a segment restricted to that region." },
+	{ id: "scribbleSegment", label: "Scribble", Icon: IconScribble, description: "Draw a freehand stroke to guide the segmentation." },
 ];
 
 const SCISSORS_OPERATIONS: { value: ScissorsOperation; label: string }[] = [
@@ -121,28 +231,10 @@ const SCISSORS_OPERATIONS: { value: ScissorsOperation; label: string }[] = [
 
 // Tools that don't have an ApplyButton — they commit directly on pointer
 // interaction, so the rendering dot is the only feedback available.
-const LIVE_COMMIT_TOOLS: Exclude<PrimaryEditTool, null>[] = ["paint", "erase", "scissors", "levelTracing", "pointSegment", "boxSegment"];
+const LIVE_COMMIT_TOOLS: Exclude<PrimaryEditTool, null>[] = ["paint", "erase", "scissors", "levelTracing", "pointSegment", "boxSegment", "lassoSegment", "scribbleSegment"];
 
 const MIN_DIAMETER_MM = 2;
 const MAX_DIAMETER_MM = 40;
-
-// Which "explain Continue / Start over / Exit" message a guided tool falls
-// under. Grow from Seeds gets its own copy; the slice-range tools (Copy/Fill
-// across slices) and Islands' pick-based ops (Remove picked/Keep picked)
-// all drive the exact same three controls, so they share one message keyed
-// off a single "seen" flag rather than repeating the popup three times.
-type GuidedHintGroup = "growSeeds" | "sliceOps";
-function guidedHintGroup(tool: PrimaryEditTool): GuidedHintGroup | null {
-	if (tool === "growFromSeeds") return "growSeeds";
-	if (tool === "copyAcrossSlices" || tool === "fillBetweenSlices" || tool === "islands") return "sliceOps";
-	return null;
-}
-const GUIDED_HINT_COPY: Record<GuidedHintGroup, string> = {
-	growSeeds:
-		"Continue moves on once you've placed your seed scribbles. Start over clears every seed and lets you begin again. Exit leaves Grow from Seeds without changing anything.",
-	sliceOps:
-		"Start over clears any choices made and lets you pick again. Exit leaves the tool without changing anything.",
-};
 
 // Ribbon height, matches --atb-ribbon-h in CSS. Exported so SegmentsPopup
 // can dock directly beneath the ribbon without duplicating the constant.
@@ -205,13 +297,21 @@ function ScissorsFlyout({ options, onChange, onCloseSettings }: {
 	 *  scissors itself stays equipped. */
 	onCloseSettings: () => void;
 }) {
+	const closeTimerRef = useRef<number | null>(null);
+	useEffect(() => () => {
+		if (closeTimerRef.current != null) window.clearTimeout(closeTimerRef.current);
+	}, []);
 	const set = <K extends keyof ScissorsOptions>(key: K, value: ScissorsOptions[K]) =>
 		onChange({ ...options, [key]: value });
 
 	// Brief "picked" state on the row before the settings flyout collapses.
 	const pickOperation = (op: ScissorsOperation) => {
 		set("operation", op);
-		window.setTimeout(() => onCloseSettings(), 320);
+		if (closeTimerRef.current != null) window.clearTimeout(closeTimerRef.current);
+		closeTimerRef.current = window.setTimeout(() => {
+			closeTimerRef.current = null;
+			onCloseSettings();
+		}, 320);
 	};
 
 	return (
@@ -255,128 +355,227 @@ function ScissorsFlyout({ options, onChange, onCloseSettings }: {
 
 
 
-// Portal-rendered tooltip — rendered to document.body and positioned via
-// getBoundingClientRect of the hovered icon, so it's never clipped by the
-// dock's own overflow:hidden/auto rules.
-function IconTooltip({
-	label, description, anchorRect,
+/** One icon slot on the ribbon (Brush, Eraser, or a user-pinned tool). The
+ *  settings chevron only appears for equip-and-use tools, matching how every
+ *  tool's settings are reached everywhere else. The icon itself is looked up
+ *  from TOOL_DEFS so that stays the single source of truth for icons. */
+function RibbonIcon({
+	id, active, disabled, hasSettingsArrow, settingsOpen, onSelect, onToggleSettings,
+	registerIconRef, dataOnboardingTarget,
 }: {
-	label: string;
-	description: string;
-	anchorRect: DOMRect | null;
+	id: EditTool;
+	active: boolean;
+	disabled: boolean;
+	hasSettingsArrow: boolean;
+	settingsOpen: boolean;
+	onSelect: () => void;
+	onToggleSettings: () => void;
+	registerIconRef: (el: HTMLButtonElement | null) => void;
+	dataOnboardingTarget?: string;
 }) {
-	if (!anchorRect) return null;
-	// Tooltip is centered above its icon by default (so it reads as an
-	// annotation on the icon rather than colliding with whatever settings
-	// flyout opens below the ribbon), but that puts it offscreen for icons
-	// near either edge (Brush on the left, Hollow on the right) — clamp the
-	// center point so the box (max-width 240) always stays fully within the
-	// viewport, with a small margin.
-	const halfWidth = 120;
-	const margin = 8;
-	const viewportWidth = typeof window !== "undefined" ? window.innerWidth : 1024;
-	const idealCenter = anchorRect.left + anchorRect.width / 2;
-	const clampedCenter = Math.min(
-		Math.max(idealCenter, halfWidth + margin),
-		viewportWidth - halfWidth - margin
-	);
-	return createPortal(
+	const info = TOOL_INFO[id];
+	const Icon = TOOL_DEFS.find((d) => d.id === id)?.Icon ?? IconBrush;
+	return (
 		<div
-			style={{
-				position: "fixed",
-				top: anchorRect.top - 10,
-				left: clampedCenter,
-				transform: "translate(-50%, -100%)",
-				background: "#fff",
-				color: "#111",
-				borderRadius: 8,
-				padding: "8px 10px",
-				minWidth: 160,
-				maxWidth: 240,
-				boxShadow: "0 8px 24px -6px rgba(0,0,0,0.45)",
-				zIndex: 500,
-				pointerEvents: "none",
-				fontFamily: "system-ui, sans-serif",
-				whiteSpace: "normal",
-			}}
+			className="atb__btn-wrap"
 		>
-			<div style={{ fontWeight: 700, fontSize: 12.5, marginBottom: 2 }}>{label}</div>
-			<div style={{ fontSize: 11.5, lineHeight: 1.35, color: "#333" }}>{description}</div>
-		</div>,
-		document.body
+			<button
+				ref={registerIconRef}
+				type="button"
+				className={`atb__btn ${active ? "is-active" : ""}`}
+				data-onboarding-target={dataOnboardingTarget}
+				onClick={onSelect}
+				aria-label={info.label}
+				title={info.label}
+				disabled={disabled}
+			>
+				<Icon size={20} />
+			</button>
+			{hasSettingsArrow && (
+				<button
+					type="button"
+					className={`atb-pop__arrow ${settingsOpen ? "is-open" : ""}`}
+					onClick={onToggleSettings}
+					onMouseDown={(event) => event.stopPropagation()}
+					aria-label={`${info.label} settings`}
+					aria-expanded={settingsOpen}
+					disabled={disabled}
+				>
+					<IconChevronDown size={14} stroke={2.25} />
+				</button>
+			)}
+		</div>
+	);
+}
+
+/** A row inside the AI / Edit flyouts: tool name and direct pin control. */
+function ToolRow({
+	id, active, disabled, onSelect, registerRef, pinned, onTogglePin,
+}: {
+	id: EditTool;
+	active: boolean;
+	disabled?: boolean;
+	onSelect: () => void;
+	registerRef: (el: HTMLButtonElement | null) => void;
+	pinned: boolean;
+	onTogglePin: () => void;
+}) {
+	const info = TOOL_INFO[id];
+	return (
+		<div className="atb-tool-row">
+			<button
+				ref={registerRef}
+				type="button"
+				className={`atb-menu-row atb-menu-row--stacked ${active ? "is-active" : ""}`}
+				onClick={onSelect}
+				disabled={disabled}
+				title={disabled ? "This tool needs an existing mask" : undefined}
+			>
+				<span className="atb-menu-row__label">{info.label}</span>
+			</button>
+			<button
+				type="button"
+				className={`atb-tool-row__pin ${pinned ? "is-pinned" : ""}`}
+				aria-label={pinned ? `Unpin ${info.label} from toolbar` : `Pin ${info.label} to toolbar`}
+				aria-pressed={pinned}
+				title={pinned ? "Unpin from toolbar" : "Pin to toolbar"}
+				disabled={disabled}
+				onMouseDown={(e) => e.stopPropagation()}
+				onClick={(e) => {
+					e.stopPropagation();
+					onTogglePin();
+				}}
+			>
+				<IconPin size={20} stroke={2} />
+			</button>
+		</div>
 	);
 }
 
 export default function AnnotationToolbar({
-	open, hasSegments, hasActiveTarget, activeTool, onToolChange,
+	open, disabled, hasActiveTarget, activeTool, onToolChange,
 	diameterMm, onDiameterChange, onDiameterPreviewChange, scissorsOptions, onScissorsOptionsChange,
+	aiNegative, onAiNegativeChange, onRefineWithModel,
 	renderFlyout, scissorsPointCount, onScissorsCancel,
-	targetKey,
-	popupRef, popupDragRef, popupMinRef, onGuidedPickingChange, anchorRef,
+	targetKey, onAiCancel, aiRunBusy, onAiCancelRun,
+	onGuidedPickingChange,
+	onUndo, onRedo, onSave, saveLabel, saveStatus, saveError, onRetrySave, onSaveShared, sharedSaveStatus, sharedSaveError, canUndo, canRedo, showHistory = true, isSaving,
+	hasTargetSegmentation, structures, colors, activeStructureId, onSelectStructure,
+	onCreateStructure, onRenameStructure, onColorChange, onDeleteStructure,
+	showOnlyTargetMask, onShowOnlyTargetMaskChange, managedStructureIds,
+	visibility, onToggleVisibility,
 }: AnnotationToolbarProps) {
-	const [hoveredTool, setHoveredTool] = useState<string | null>(null);
-	const [hoveredRect, setHoveredRect] = useState<DOMRect | null>(null);
+	const interactiveCaps = useInteractiveCapabilities();
+	useEffect(() => { primeInteractiveLicense(); }, []);
+	// Keyed to the icon <button> itself (not its wrapper, which also carries
+	// the settings chevron) so a settings flyout anchored here centers its
+	// pointer on the icon rather than on icon+chevron combined.
 	const iconRefs = useRef<Record<string, HTMLElement | null>>({});
-	// Just the icon <button> itself, keyed the same as iconRefs — needed
-	// only for LIVE_COMMIT_TOOLS, whose wrapper div also contains the
-	// separate FlyoutArrow chevron beside the icon. Anchoring the settings
-	// flyout to that wrapper (as iconRefs alone would) meant the computed
-	// center included the arrow's own width, so the flyout's pointer sat
-	// visibly right of the icon's true center instead of directly under
-	// it. Anchoring to the icon button alone keeps the pointer centered on
-	// the icon regardless of the arrow sitting beside it.
-	const btnRefs = useRef<Record<string, HTMLElement | null>>({});
+	const aiFlyout = useFlyout(false, { scope: "top" });
+	const [refinePanelOpen, setRefinePanelOpen] = useState(false);
+	const editFlyout = useFlyout(false, { scope: "top" });
+	useEffect(() => { if (!aiFlyout.open) setRefinePanelOpen(false); }, [aiFlyout.open]);
+	const aiBtnRef = useRef<HTMLButtonElement | null>(null);
+	// The Edit button also anchors settings opened from its flyout rows.
+	const editBtnRef = useRef<HTMLButtonElement | null>(null);
+	// Row <button> per tool inside the Edit flyout, so a tool opened from there
+	// can anchor its settings panel under the row that was actually clicked.
+	const flyoutRowRefs = useRef<Record<string, HTMLElement | null>>({});
+	// local fallback if parent does not control ± toggle
+	const [localAiNegative, setLocalAiNegative] = useState(false);
+	const aiNegativeEffective = aiNegative ?? localAiNegative;
+	const setAiNegativeEffective = (v: boolean) => {
+		if (onAiNegativeChange) onAiNegativeChange(v);
+		else setLocalAiNegative(v);
+	};
+	const isAiActive = isAiTool(activeTool);
+	// Advanced Edit/Draw controls are deliberately hidden in the current toolbar.
+	const showAdvancedEditControls = false;
 
-	// --- Walkthrough ----------------------------------------------------------
-	// One overview tour that auto-opens on first visit (see effect below).
-	const [overviewWalkthroughOpen, setOverviewWalkthroughOpen] = useState(false);
-	// "Pick a class first" hint — shown when a disabled tool icon is clicked
-	// (disabled buttons don't fire onClick, so this replaces that silent no-op).
-	const [pickClassHintOpen, setPickClassHintOpen] = useState(false);
-	const [pickClassHintRect, setPickClassHintRect] = useState<DOMRect | null>(null);
-	// "Explain Continue/Start over/Exit" — shown the first time a guided flow
-	// (Grow from Seeds, Copy/Fill-across-slices, Islands' pick ops) actually
-	// surfaces those controls, once per flow family per session.
-	const [guidedHintOpen, setGuidedHintOpen] = useState(false);
-	const [guidedHintRect, setGuidedHintRect] = useState<DOMRect | null>(null);
-	const [guidedHintText, setGuidedHintText] = useState<string>("");
-	const guidedControlsBoxRef = useRef<HTMLDivElement>(null);
-	const prevGuidedControlsRef = useRef<GuidedFlowControls | null>(null);
-	const [, setPanelRect] = useState<DOMRect | null>(null);
-	const [, setPanelDragRect] = useState<DOMRect | null>(null);
-	const [, setDockRect] = useState<DOMRect | null>(null);
-	const [, setDockDragRect] = useState<DOMRect | null>(null);
-	const [, setDockMinRect] = useState<DOMRect | null>(null);
-	const [, setPanelMinRect] = useState<DOMRect | null>(null);
-	// Measured from refs the parent (VisualizationPage) hands in, since the
-	// popup and slice-jump overlay live outside this component.
-	const [, setPopupRectMeasured] = useState<DOMRect | null>(null);
-	const [, setPopupDragRectMeasured] = useState<DOMRect | null>(null);
-	const [, setPopupMinRectMeasured] = useState<DOMRect | null>(null);
+	const [pinnedTools, setPinnedTools] = useState<string[]>(() => {
+		try {
+			const stored = localStorage.getItem('bodymaps_pinned_tools');
+			if (stored) return JSON.parse(stored);
+		} catch {
+			// Pinned tools are optional when browser storage is unavailable.
+		}
+		return [];
+	});
+	// Pinning uses a direct control on each flyout row; storage and the
+	// between-Edit-and-Undo placement are unchanged.
+	const togglePin = (id: EditTool) => {
+		setPinnedTools(prev => {
+			const next = prev.includes(id) ? prev.filter(t => t !== id) : [...prev, id];
+			try {
+				localStorage.setItem('bodymaps_pinned_tools', JSON.stringify(next));
+			} catch {
+				// Keep the current-session pin even when persistence is blocked.
+			}
+			return next;
+		});
+	};
+
 
 	const fieldRef = useRef<HTMLDivElement>(null);
 	const panelBodyRef = useRef<HTMLDivElement>(null);
 	// Unstyled inner wrapper measured for --atb-panel-h (see JSX usage below
 	// for why measuring the styled body directly caused runaway growth).
 	const panelBodyContentRef = useRef<HTMLDivElement>(null);
-	const panelMinRef = useRef<HTMLButtonElement>(null);
 	const dockElRef = useRef<HTMLDivElement>(null);
-	// Unstyled inner wrapper measured for --atb-ribbon-h. Observing the
-	// styled dock element itself (which has `min-height: var(--atb-ribbon-h)`)
-	// would be self-referential and grow without bound.
+	// Inner row keeps the annotation controls centered with the help control pinned at the end.
 	const dockContentRef = useRef<HTMLDivElement>(null);
-	const dockDragRef = useRef<HTMLDivElement>(null);
+	const controlsRef = useRef<HTMLDivElement>(null);
+	const contextRef = useRef<HTMLDivElement>(null);
+	const [tourStep, setTourStep] = useState<number | null>(() => hasCompletedOnboarding() ? null : 0);
+	const [tourTargets, setTourTargets] = useState<{ rects: DOMRect[]; reason: "missing" | "offscreen" | null }>({ rects: [], reason: null });
+	const finishTour = useCallback(() => {
+		setTourStep(null);
+		markOnboardingComplete();
+		contextRef.current?.querySelector<HTMLButtonElement>("button")?.focus();
+	}, []);
+
+	useLayoutEffect(() => {
+		if (!open || tourStep === null) return;
+		const sync = () => {
+			revealOnboardingTargets(tourStep, document);
+			const resolved = resolveOnboardingTargets(tourStep, document);
+			const rects = resolved.elements.map((element) => element.getBoundingClientRect());
+			setTourTargets((previous) => {
+				const sameRects = previous.rects.length === rects.length && rects.every((next, index) => {
+					const old = previous.rects[index];
+					return old.x === next.x && old.y === next.y && old.width === next.width && old.height === next.height;
+				});
+				return sameRects && previous.reason === resolved.reason ? previous : { rects, reason: resolved.reason };
+			});
+		};
+		sync();
+		const observer = new ResizeObserver(sync);
+		if (dockElRef.current) observer.observe(dockElRef.current);
+		if (controlsRef.current) observer.observe(controlsRef.current);
+		resolveOnboardingTargets(tourStep, document).elements.forEach((element) => observer.observe(element));
+		window.addEventListener("resize", sync);
+		window.addEventListener("scroll", sync, true);
+		const rootStyleObserver = new MutationObserver(sync);
+		rootStyleObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["style"] });
+		return () => {
+			observer.disconnect();
+			rootStyleObserver.disconnect();
+			window.removeEventListener("resize", sync);
+			window.removeEventListener("scroll", sync, true);
+		};
+	}, [open, tourStep, activeTool, hasActiveTarget, hasTargetSegmentation, pinnedTools, saveStatus]);
 
 	// Measures the ribbon's real height into --atb-ribbon-h (consumed by
 	// VisualizationPage.css to reserve space above the CT viewport), since a
 	// hardcoded value drifts as row contents change.
 	// useLayoutEffect so it lands before paint, avoiding a one-frame flash of
-	// the CSS fallback height. Math.ceil + 1px pad absorbs sub-pixel rounding.
+	// the CSS fallback height. The dock has a fixed minimum height, independent
+	// of this measurement, so observing it cannot cause a feedback loop.
 	useLayoutEffect(() => {
-		const el = dockContentRef.current;
+		const el = dockElRef.current;
 		if (!el) return;
 		const sync = () => {
-			const h = Math.ceil(el.getBoundingClientRect().height) + 1;
+			const h = Math.ceil(el.getBoundingClientRect().height);
 			document.documentElement.style.setProperty("--atb-ribbon-h", `${h}px`);
 		};
 		sync();
@@ -386,60 +585,6 @@ export default function AnnotationToolbar({
 		// `open` is a dependency (not `[]`) so this re-runs and picks up the
 		// real element once the ribbon actually mounts.
 	}, [open]);
-
-	// Pointer-arrow tracking — keeps the little up-chevron
-	// (.atb--horizontal__pointer) aligned under the pencil button and just
-	// above the ribbon, regardless of where the screen-centered ribbon or
-	// the button end up (window resizes, sidebar open/close reflowing the
-	// main toolbar, etc). Stored as fixed viewport coordinates (not an
-	// offset within the ribbon) since the chevron is rendered as a sibling
-	// of the ribbon — see the render comment below for why. `null` hides
-	// the chevron entirely rather than falling back to a guessed position,
-	// since a wrong guess would point at nothing.
-	// Size of the little rotated-square notch below, so the position math
-	// and the CSS agree on how far it should straddle the ribbon's own
-	// top border (half on each side, same technique FlyoutPrimitives uses
-	// for `.atb-pop__pointer`).
-	const POINTER_NOTCH_SIZE = 13;
-	const [pointerPos, setPointerPos] = useState<{ left: number; top: number } | null>(null);
-	useLayoutEffect(() => {
-		if (!open) return;
-		const sync = () => {
-			const anchorEl = anchorRef?.current;
-			const ribbonEl = dockElRef.current;
-			if (!anchorEl || !ribbonEl) { setPointerPos(null); return; }
-			const anchorRect = anchorEl.getBoundingClientRect();
-			const ribbonRect = ribbonEl.getBoundingClientRect();
-			const anchorCenterX = anchorRect.left + anchorRect.width / 2;
-			// Clamped inside the ribbon's own horizontal bounds (with a
-			// little inset) so a pencil button sitting far to one side
-			// never pushes the notch off the ribbon's rounded corner.
-			const left = Math.min(
-				Math.max(anchorCenterX, ribbonRect.left + 14),
-				ribbonRect.right - 14,
-			);
-			// Sits ON the ribbon's own top border (straddling it, half
-			// above/half below) rather than floating free in the gap
-			// above the ribbon — this is what actually reads as "grown
-			// out of the ribbon" the way FlyoutPanel's own pointer grows
-			// out of a settings flyout, instead of a separate decoration
-			// hovering between the button and the ribbon with visible
-			// space on both sides.
-			setPointerPos({ left, top: ribbonRect.top - POINTER_NOTCH_SIZE / 2 });
-		};
-		sync();
-		window.addEventListener("resize", sync);
-		// Anchor and ribbon can both move without a window resize (e.g. the
-		// AI sidebar toggling shifts the main toolbar's layout), so re-check
-		// on any observed size change of either element too.
-		const ro = new ResizeObserver(sync);
-		if (anchorRef?.current) ro.observe(anchorRef.current);
-		if (dockElRef.current) ro.observe(dockElRef.current);
-		return () => {
-			window.removeEventListener("resize", sync);
-			ro.disconnect();
-		};
-	}, [open, anchorRef]);
 
 	// The per-tool settings panel floats over the viewer (anchored under
 	// whichever icon opened it — see `toolFlyout` below), so it never needs
@@ -488,8 +633,6 @@ export default function AnnotationToolbar({
 		toolFlyout.setOpen(false);
 		toolFlyout.anchorRef.current = null;
 		setGuidedControls(null);
-		setHoveredTool(null);
-		setHoveredRect(null);
 		onToolChange(null);
 		// eslint-disable-next-line react-hooks/exhaustive-deps
 	}, [open]);
@@ -505,108 +648,53 @@ export default function AnnotationToolbar({
 		guidedControlsRef.current?.onExit();
 		toolFlyout.setOpen(false);
 		setGuidedControls(null);
-		setHoveredTool(null);
-		setHoveredRect(null);
 		onToolChange(null);
 		// eslint-disable-next-line react-hooks/exhaustive-deps
 	}, [targetKey, open]);
 
 	const openToolSettings = (tool: Exclude<PrimaryEditTool, null>) => {
-		if (!hasSegments || !hasActiveTarget) return;
+		if (!hasActiveTarget || disabled || (!hasTargetSegmentation && tool !== "paint" && tool !== "erase")) return;
 		if (activeTool !== tool) onToolChange(tool);
-		// LIVE_COMMIT_TOOLS anchor to their own icon button (btnRefs) so
-		// the flyout centers on the icon, not the wider icon+arrow
-		// wrapper — see the btnRefs comment above for why.
-		toolFlyout.anchorRef.current = btnRefs.current[tool] ?? iconRefs.current[tool] ?? null;
+		// Anchor preference: the flyout row that was clicked, then the icon on
+		// the ribbon (Brush/Eraser/pinned tools), then the Edit button that
+		// opened the flyout in the first place — so the settings panel is never
+		// stranded without an anchor.
+		toolFlyout.anchorRef.current = flyoutRowRefs.current[tool] ?? iconRefs.current[tool] ?? editBtnRef.current;
 		toolFlyout.setOpen(true);
 	};
-	const showTooltip = useCallback((id: string) => {
-		const el = iconRefs.current[id];
-		setHoveredRect(el ? el.getBoundingClientRect() : null);
-		setHoveredTool(id);
-	}, []);
-	const hideTooltip = useCallback((id: string) => {
-		setHoveredTool((cur) => (cur === id ? null : cur));
-		setHoveredRect((cur) => (hoveredTool === id ? null : cur));
-	}, [hoveredTool]);
 
 
-	// Recompute every spotlight target while the overview walkthrough is
-	// open. Runs on every render while open (cheap: a handful of
-	// getBoundingClientRect calls) so it stays correct across panel drags,
-	// minimize/expand, and window resizes — none of which have one single
-	// event to hook reliably given both panels are freely draggable.
-	useLayoutEffect(() => {
-		if (!overviewWalkthroughOpen) return;
-		const measure = () => {
-			setPanelRect(panelBodyRef.current ? panelBodyRef.current.getBoundingClientRect() : null);
-			setPanelDragRect(null);
-			setDockRect(dockElRef.current ? dockElRef.current.getBoundingClientRect() : null);
-			setDockDragRect(dockDragRef.current ? dockDragRef.current.getBoundingClientRect() : null);
-			// The dock's minimize button doesn't have its own dedicated ref —
-			// it's already tracked in iconRefs (keyed "__min") for the tooltip
-			// system, so reuse that instead of threading through a second ref.
-			const dockMinEl = iconRefs.current["__min"];
-			setDockMinRect(dockMinEl ? dockMinEl.getBoundingClientRect() : null);
-			setPanelMinRect(panelMinRef.current ? panelMinRef.current.getBoundingClientRect() : null);
-			setPopupRectMeasured(popupRef?.current ? popupRef.current.getBoundingClientRect() : null);
-			setPopupDragRectMeasured(popupDragRef?.current ? popupDragRef.current.getBoundingClientRect() : null);
-			setPopupMinRectMeasured(popupMinRef?.current ? popupMinRef.current.getBoundingClientRect() : null);
-		};
-		measure();
-		window.addEventListener("resize", measure);
-		window.addEventListener("scroll", measure, true);
-		const id = window.setInterval(measure, 200); // catches drag moves without their own event hook
-		return () => {
-			window.removeEventListener("resize", measure);
-			window.removeEventListener("scroll", measure, true);
-			window.clearInterval(id);
-		};
-	}, [overviewWalkthroughOpen, activeTool, popupRef, popupDragRef, popupMinRef]);
+	const enabled = hasActiveTarget && !disabled;
+	const pickerColors = colors ?? {};
 
-	// First-run auto-open: the moment this toolbar is opened (Annotate
-	// pressed) with no target picked yet, show the overview tour once per
-	// browser. Reopening the dock later (or already having a target) never
-	// re-triggers it — there's no manual launcher to bring it back after.
-	useEffect(() => {
-		if (!open) return;
-		if (hasActiveTarget) return;
-		let alreadySeen = false;
-		try {
-			alreadySeen = typeof window !== "undefined" && window.sessionStorage.getItem(OVERVIEW_WALKTHROUGH_SEEN_KEY) === "1";
-		} catch { /* sessionStorage unavailable — just show it */ }
-		if (!alreadySeen) setOverviewWalkthroughOpen(true);
-		// eslint-disable-next-line react-hooks/exhaustive-deps
-	}, [open]);
+	// --- Toolbar state machine ------------------------------------------------
+	// Everything below renders off this rather than off ad-hoc conditions, so
+	// "what shows when" lives in exactly one table (annotationToolbarState.ts):
+	// which of the four states we're in, which slots that state exposes, and
+	// whether the AI slot reads "AI segment" or "AI refine".
+	const toolbarState = deriveToolbarState({ hasActiveTarget, hasTargetSegmentation, activeTool });
+	const layout = toolbarLayout(toolbarState, activeTool);
+	// A pinned tool that the current state already renders as its own slot
+	// (Brush/Eraser while editing) must not be drawn twice.
+	const pinnedVisible = layout.pinned
+		? pinnedTools.filter((id) => !["paint", "scissors", "erase"].includes(id))
+		: [];
 
-	// Same reasoning as the overview walkthrough's own measuring effect just
-	// above: the popup can be dragged, so there's no single event to hook —
-	// recompute on a short interval plus resize/scroll while the hint is
-	// showing.
-	useLayoutEffect(() => {
-		if (!pickClassHintOpen) return;
-		const measure = () => setPickClassHintRect(popupRef?.current ? popupRef.current.getBoundingClientRect() : null);
-		measure();
-		window.addEventListener("resize", measure);
-		window.addEventListener("scroll", measure, true);
-		const id = window.setInterval(measure, 200);
-		return () => {
-			window.removeEventListener("resize", measure);
-			window.removeEventListener("scroll", measure, true);
-			window.clearInterval(id);
-		};
-	}, [pickClassHintOpen, popupRef]);
-
-	// The hint exists to explain why a click didn't do anything — once a
-	// class actually gets picked there's nothing left to explain, so don't
-	// make the person also remember to dismiss it themselves.
-	useEffect(() => {
-		if (hasActiveTarget) setPickClassHintOpen(false);
-	}, [hasActiveTarget]);
-
-	const dismissPickClassHint = useCallback(() => setPickClassHintOpen(false), []);
-
-	const enabled = hasSegments && hasActiveTarget;
+	/** Pick a tool from either flyout: close the flyout, then arm the tool
+	 *  (equip-and-use: brush, eraser, scissors, level tracing, AI prompts) or
+	 *  open its settings panel straight away (one-shot tools like Margin or
+	 *  Smooth, which are "click once, configure, apply"). */
+	const selectFromFlyout = (id: EditTool) => {
+		if (!enabled || (!hasTargetSegmentation && !isAiTool(id) && id !== "paint" && id !== "erase")) return;
+		aiFlyout.setOpen(false);
+		editFlyout.setOpen(false);
+		if (LIVE_COMMIT_TOOLS.includes(id)) {
+			toolFlyout.setOpen(false);
+			onToolChange(id);
+			return;
+		}
+		openToolSettings(id);
+	};
 
 	// LIVE_COMMIT_TOOLS (paint/erase/scissors/level tracing) are "equip and
 	// use" tools — clicking them just arms the tool, same as before, and they
@@ -633,6 +721,9 @@ export default function AnnotationToolbar({
 		}
 		if (LIVE_COMMIT_TOOLS.includes(tool)) {
 			toolFlyout.setOpen(false);
+			// Arming an AI prompt tool from its pinned ribbon icon also dismisses
+			// the AI flyout it may have been picked from.
+			if (isAiTool(tool)) aiFlyout.setOpen(false);
 			onToolChange(tool);
 		} else {
 			openToolSettings(tool);
@@ -670,56 +761,6 @@ export default function AnnotationToolbar({
 		if (!activeTool) setGuidedControls(null);
 	}, [activeTool]);
 
-	// Fires once, on the null -> present transition (not on every re-render
-	// while a flow is already running), the first time this session that a
-	// given guided-flow family actually shows its Continue/Start over/Exit
-	// controls. Skipped while `busy` — those controls aren't on screen yet
-	// (see the `guidedControls.busy` branch in the render below).
-	useEffect(() => {
-		const wasPresent = prevGuidedControlsRef.current;
-		prevGuidedControlsRef.current = guidedControls;
-		if (wasPresent || !guidedControls || guidedControls.busy) return;
-		const group = guidedHintGroup(activeTool);
-		if (!group || !activeTool) return;
-		// Per-tool key (not per-group) — Grow from Seeds having been seen
-		// shouldn't suppress the explainer for Copy across slices, Fill
-		// between slices, or Islands, and vice versa between those three.
-		const seenKey = `${GUIDED_HINT_SEEN_KEY_PREFIX}${activeTool}`;
-		let alreadySeen = false;
-		try {
-			alreadySeen = typeof window !== "undefined" && window.sessionStorage.getItem(seenKey) === "1";
-		} catch { /* sessionStorage unavailable — just show it */ }
-		if (alreadySeen) return;
-		setGuidedHintText(GUIDED_HINT_COPY[group]);
-		setGuidedHintOpen(true);
-		try {
-			if (typeof window !== "undefined") window.sessionStorage.setItem(seenKey, "1");
-		} catch { /* not worth blocking on */ }
-	}, [guidedControls, activeTool]);
-
-	// Once the flow's controls go away (tool exited/deselected) or flip into
-	// `busy` (buttons swap for the "Applying…" indicator), the hint no
-	// longer has anything to point at, so close it automatically.
-	useEffect(() => {
-		if (!guidedControls || guidedControls.busy) setGuidedHintOpen(false);
-	}, [guidedControls]);
-
-	useLayoutEffect(() => {
-		if (!guidedHintOpen) return;
-		const measure = () => setGuidedHintRect(guidedControlsBoxRef.current ? guidedControlsBoxRef.current.getBoundingClientRect() : null);
-		measure();
-		window.addEventListener("resize", measure);
-		window.addEventListener("scroll", measure, true);
-		const id = window.setInterval(measure, 200); // controls sit in a fixed ribbon, but keep parity with the other live-measured hints
-		return () => {
-			window.removeEventListener("resize", measure);
-			window.removeEventListener("scroll", measure, true);
-			window.clearInterval(id);
-		};
-	}, [guidedHintOpen]);
-
-	const dismissGuidedHint = useCallback(() => setGuidedHintOpen(false), []);
-
 	// Signals "applied" from one-shot tool flyouts — closes settings and
 	// clears the tool's active highlight, same as clicking the icon again.
 	const handleToolApplied = useCallback(() => {
@@ -736,99 +777,263 @@ export default function AnnotationToolbar({
 	// instead of `open` gating a hard unmount that couldn't animate out.
 	return createPortal(
 		<>
-		{/* Connects the ribbon back to the pencil button that opened it —
-			now built the exact same way FlyoutPanel connects its own
-			settings panels to the icon/row that spawned them (see
-			`.atb-pop__pointer` in FlyoutPrimitives.css): a small square,
-			rotated 45°, colored and bordered to match the ribbon itself,
-			straddling the ribbon's own top edge so it visibly grows out
-			of the ribbon's shape instead of floating as a separate glyph
-			in the gap above it (which is what the plain IconChevronUp
-			here used to do, and why it never read as "connected").
-
-			Rendered as a SIBLING of `.atb-shell` (not a descendant of it)
-			for the same reason as before: `.atb-shell` carries a CSS
-			`transform` for its open/close slide + centering, and per spec
-			any transformed ancestor becomes the containing block for its
-			`position: fixed` descendants — a notch nested inside it would
-			have its "fixed" left/top resolved against the shell's own
-			box, not the viewport, even though pointerPos below is real
-			viewport coordinates from getBoundingClientRect(). Only
-			rendered once we have a real measured position, so it never
-			flashes at a wrong default location. */}
-		{pointerPos !== null && (
-			<div
-				className="atb--horizontal__pointer"
-				style={{ left: pointerPos.left, top: pointerPos.top }}
-				aria-hidden="true"
-			/>
-		)}
-		<div className={`atb-shell ${open ? "is-open" : "is-closed"}`}>
+		<div className={`atb-shell ${open ? "is-open" : "is-closed"}`} aria-hidden={!open} inert={!open}>
 		<div
 			ref={dockElRef}
 			className={`atb atb--horizontal ${!enabled ? "atb--disabled" : ""}`}
 			role="toolbar"
 			aria-orientation="horizontal"
 		>
-			<div ref={dockContentRef} style={{ display: "flex", alignItems: "center", justifyContent: "center", width: "100%" }}>
-			<div style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 13}}>
-				{TOOL_DEFS.map(({ id, label, Icon, description }) => {
-					// Only equip-and-use tools (paint/erase/scissors/level tracing)
-					// get a settings arrow; other tools open settings on icon click.
-					const hasSettingsArrow =
-						LIVE_COMMIT_TOOLS.includes(id) && id !== "pointSegment" && id !== "boxSegment";
-					const settingsOpenHere = toolFlyout.open && activeTool === id;
+			<div ref={dockContentRef} className="atb-main-row">
+			<div ref={controlsRef} className="atb-controls">
+			{/* Level 1 — exactly the slots the current state exposes, in spec
+			    order: structure picker, AI segment, polarity, edit, inline/pinned
+			    tools, then history + save. Driven entirely by `layout` above. */}
+			<div className="atb-primary-controls">
+				{/* 1 — Structure picker. */}
+				{open && layout.structurePicker && (
+					<StructurePicker
+						disabled={disabled}
+						structures={structures}
+						colors={pickerColors}
+						activeStructureId={activeStructureId}
+						onSelectStructure={onSelectStructure}
+						onCreateStructure={onCreateStructure}
+						onRenameStructure={onRenameStructure}
+						onColorChange={onColorChange}
+						onDeleteStructure={onDeleteStructure}
+						showOnlyTargetMask={showOnlyTargetMask}
+						onShowOnlyTargetMaskChange={onShowOnlyTargetMaskChange}
+						managedStructureIds={managedStructureIds}
+						visibility={visibility}
+						onToggleVisibility={onToggleVisibility}
+					/>
+				)}
+
+				{/* 2 — AI Segment. One control wearing the label the situation
+				    calls for: "AI segment" while the structure is empty,
+				    "AI refine" once a mask exists, and — once an option has been
+				    picked out of the flyout — the name of that option, so the
+				    button reflects what is armed rather than the fact that you
+				    intended to refine something. All of them open the same
+				    three-option flyout. */}
+				{layout.ai && (() => {
+					const ai = aiSlotCopy(layout.ai, activeTool);
+					const toggleAiFlyout = () => {
+						if (!enabled) return;
+						if (aiFlyout.open) { aiFlyout.setOpen(false); return; }
+						aiFlyout.anchorRef.current = aiBtnRef.current;
+						aiFlyout.setOpen(true);
+					};
 					return (
 						<div
-							key={id}
-							ref={(el) => { iconRefs.current[id] = el; }}
-							style={{ position: "relative", display: "inline-flex", alignItems: "center" }}
-							onMouseEnter={() => showTooltip(id)}
-							onMouseLeave={() => hideTooltip(id)}
+							className="atb__btn-wrap"
 						>
 							<button
-								ref={(el) => { if (hasSettingsArrow) btnRefs.current[id] = el; }}
-								className={`atb__btn ${activeTool === id ? "is-active" : ""}`}
-								onClick={() => { if (enabled) selectTool(id); else setPickClassHintOpen(true); }}
-								aria-label={label}
-								aria-disabled={!enabled}
-								onFocus={() => showTooltip(id)}
-								onBlur={() => hideTooltip(id)}
+								ref={aiBtnRef}
+								type="button"
+								className={`atb__label-btn ${layout.ai === "start" ? "atb__label-btn--primary" : ""} ${isAiActive ? "is-active" : ""}`}
+								data-onboarding-target="ai"
+								aria-haspopup="menu"
+								aria-expanded={aiFlyout.open}
+								disabled={!enabled}
+								onClick={toggleAiFlyout}
 							>
-								<Icon size={20} />
+								✦ {ai.label} <IconChevronDown size={14} />
 							</button>
-							{hasSettingsArrow && (
-								<FlyoutArrow
-									open={settingsOpenHere}
-									onClick={() => {
-										// Mirrors the main icon button's disabled-click handling above:
-										// the arrow previously called openToolSettings unconditionally,
-										// even when `enabled` was false, silently opening a tool's
-										// settings flyout with no class selected. Route it through the
-										// same "pick a class first" walkthrough popout instead.
-										if (!enabled) { setPickClassHintOpen(true); return; }
-										if (settingsOpenHere) toolFlyout.setOpen(false);
-										else openToolSettings(id);
-									}}
-									label={`${label} settings`}
-								/>
-							)}
-							{hoveredTool === id && (
-								<IconTooltip
-									label={label}
-									description={
-										!hasSegments
-											? `${description} (no volume loaded)`
-											: !hasActiveTarget
-												? `${description}`
-												: description
-									}
-									anchorRect={hoveredRect}
-								/>
-							)}
 						</div>
 					);
+				})()}
+
+				{/* 3 — Polarity. Only while an AI prompt tool is armed (spec §5) —
+				    during manual editing Brush/Eraser carry their own implicit
+				    polarity, so a separate toggle there is noise. Shift-held
+				    flipping is owned by the parent, which is where the value the
+				    prompt tools actually read lives. */}
+				{layout.polarity && (
+					<div className="atb-polarity" role="group" aria-label="Add or remove">
+						{([false, true] as const).map((negative) => (
+							<button
+								key={String(negative)}
+								type="button"
+								className={`atb-polarity__btn ${aiNegativeEffective === negative ? "is-active" : ""}`}
+								onClick={() => setAiNegativeEffective(negative)}
+								disabled={disabled}
+								aria-pressed={aiNegativeEffective === negative}
+							>
+								{negative ? "Remove" : "Add"}
+							</button>
+						))}
+					</div>
+				)}
+				{/* The one control that stays live while a run is in flight. Idle it
+				    is the way out of the sticky (equip-and-use) AI tool — same
+				    effect as Esc, cancelling any half-drawn outline and deselecting
+				    the tool. While the model is working it becomes Stop, because
+				    "wait for it and then undo" is the wrong answer to a click that
+				    went to the wrong place. */}
+				{isAiActive && (
+					<button
+						type="button"
+						className={`atb__btn atb__btn--ai-cancel ${aiRunBusy ? "is-stop" : ""}`}
+						onClick={() => (aiRunBusy ? onAiCancelRun?.() : onAiCancel?.())}
+						title={aiRunBusy ? "Stop this AI step (Esc)" : "Cancel AI tool (Esc)"}
+						aria-label={aiRunBusy ? "Stop this AI step" : "Cancel AI tool"}
+					>
+						{aiRunBusy ? <IconPlayerStop size={18} /> : <IconX size={20} />}
+					</button>
+				)}
+
+				{/* The full Edit/Draw menu is temporarily hidden. Keep its code below
+				    so the specialized tools can be restored without rebuilding them. */}
+				{showAdvancedEditControls && (layout.edit || layout.more) && (
+					<button
+						ref={editBtnRef}
+						type="button"
+						className="atb__label-btn"
+						data-onboarding-target={hasTargetSegmentation ? "edit" : "draw edit"}
+						aria-haspopup="menu"
+						aria-expanded={editFlyout.open}
+						disabled={!enabled}
+						onClick={() => {
+							if (!enabled) return;
+							if (editFlyout.open) { editFlyout.setOpen(false); return; }
+							editFlyout.anchorRef.current = editBtnRef.current;
+							editFlyout.setOpen(true);
+						}}
+					>
+						{layout.more ? "⋯ More" : hasTargetSegmentation ? "Edit tools" : "Draw"} <IconChevronDown size={14} />
+					</button>
+				)}
+
+				{/* Scissors remains implemented but is temporarily hidden from the viewer controls. */}
+				{hasActiveTarget && (["paint", "erase"] as const).map((id) => {
+					return (
+						<RibbonIcon
+							key={id}
+							id={id}
+							active={activeTool === id}
+							disabled={!enabled}
+							hasSettingsArrow
+							dataOnboardingTarget="draw edit manual-edit"
+							settingsOpen={toolFlyout.open && activeTool === id}
+							onSelect={() => selectTool(id)}
+							onToggleSettings={() => {
+								if (toolFlyout.open && activeTool === id) toolFlyout.setOpen(false);
+								else openToolSettings(id);
+							}}
+							registerIconRef={(el) => { iconRefs.current[id] = el; }}
+						/>
+					);
 				})}
+
+				{/* Pinned tools (spec §6) — between manual tools and history. */}
+				{pinnedVisible.map((id) => (
+					<RibbonIcon
+						key={id}
+						id={id as EditTool}
+						active={activeTool === id}
+						disabled={!enabled}
+						hasSettingsArrow={LIVE_COMMIT_TOOLS.includes(id as EditTool) && !isAiTool(id as EditTool)}
+						settingsOpen={toolFlyout.open && activeTool === id}
+						onSelect={() => selectTool(id as EditTool)}
+						onToggleSettings={() => {
+							if (toolFlyout.open && activeTool === id) toolFlyout.setOpen(false);
+							else openToolSettings(id as EditTool);
+						}}
+						registerIconRef={(el) => { iconRefs.current[id] = el; }}
+					/>
+				))}
+
+				{((showHistory && (layout.undo || layout.redo)) || layout.save || layout.finishEditing) && (
+					<span className="atb__divider" aria-hidden="true" />
+				)}
+
+				{/* 5 — Undo / Redo. Icons only: they're used constantly and a label
+				    would eat the ribbon's width. */}
+				{showHistory && layout.undo && (
+					<button
+						type="button"
+						className="atb__btn"
+						onClick={() => onUndo()}
+						disabled={!canUndo || disabled}
+						aria-label={CONTROL_INFO.undo.label}
+					>
+						<IconArrowBackUp size={20} />
+					</button>
+				)}
+				{showHistory && layout.redo && (
+					<button
+						type="button"
+						className="atb__btn"
+						onClick={() => onRedo()}
+						disabled={!canRedo || disabled}
+						aria-label={CONTROL_INFO.redo.label}
+					>
+						<IconArrowForwardUp size={20} />
+					</button>
+				)}
+
+				{/* Save remains available while the target is being edited. */}
+				{layout.save && (
+					<>
+						{onSaveShared && (
+							<>
+								<button
+									type="button"
+									className="atb__label-btn"
+									data-testid="save-to-jhu-server"
+									onClick={() => onSaveShared()}
+									disabled={sharedSaveStatus === "saving" || isSaving || saveStatus === "saving" || disabled}
+									title="Replace the version of this scan everyone sees"
+								>
+									{sharedSaveStatus === "saving" ? <IconLoader size={15} className="spin" /> : <IconCloudUpload size={15} />}
+									Save to JHU server
+								</button>
+								{sharedSaveStatus === "saved" && <span className="atb-save-status" role="status">Saved for everyone</span>}
+								{sharedSaveStatus === "error" && (
+									<span className="atb-save-status atb-save-status--error" role="status" title={sharedSaveError}>
+										{sharedSaveError || "Shared save failed"}
+									</span>
+								)}
+							</>
+						)}
+						<button
+							type="button"
+							className="atb__label-btn atb__label-btn--primary"
+							data-onboarding-target="save"
+							onClick={() => onSave()}
+							disabled={isSaving || saveStatus === "saving" || disabled}
+							aria-label={saveLabel ?? CONTROL_INFO.save.label}
+							title={saveLabel ? "Download the segmentation as a file" : undefined}
+						>
+							{isSaving || saveStatus === "saving" ? <IconLoader size={15} className="spin" /> : <IconDeviceFloppy size={15} />}
+							{saveLabel ?? "Save"}
+						</button>
+						{saveStatus === "dirty" && <span className="atb-save-status" role="status">Unsaved</span>}
+						{saveStatus === "saved" && <span className="atb-save-status" role="status">Saved</span>}
+						{saveStatus === "error" && (
+							<span className="atb-save-status atb-save-status--error" role="status" title={saveError}>
+								Save failed
+								{onRetrySave && <button type="button" className="atb-save-status__retry" onClick={onRetrySave} disabled={disabled || isSaving}>Retry</button>}
+							</span>
+						)}
+					</>
+				)}
+
+				{/* Leaves manual editing without saving. */}
+				{layout.finishEditing && (
+					<button
+						type="button"
+						className="atb__label-btn"
+						aria-label="Finish editing"
+						title="Finish editing"
+						onClick={() => onToolChange(null)}
+						disabled={disabled}
+					>
+						Finish
+					</button>
+				)}
 			</div>
 
 			{/* Exit / Start over / Continue for the running guided flow
@@ -840,7 +1045,6 @@ export default function AnnotationToolbar({
 			    popup, not for a visible label). */}
 			{guidedControls && (
 				<div
-					ref={guidedControlsBoxRef}
 					style={{
 						flexShrink: 0,
 						display: "flex",
@@ -913,7 +1117,7 @@ export default function AnnotationToolbar({
 										}
 										guidedControls.onContinue?.();
 									}}
-									aria-disabled={!!guidedControls.continueDisabled}
+									disabled={!!guidedControls.continueDisabled || !!disabled}
 									className="atb-guided__btn atb-guided__btn--continue"
 									style={{
 										animation: guidedControls.continueDisabled ? undefined : "seg-effect-continue-pulse 1.6s ease-in-out infinite",
@@ -943,6 +1147,13 @@ export default function AnnotationToolbar({
 				</div>
 			)}
 
+			</div>{/* /controlsRef */}
+			<div ref={contextRef} className="atb-context-slot">
+				<AnnotationContext
+					tourOpen={tourStep !== null}
+					onToggleTour={() => tourStep === null ? setTourStep(0) : finishTour()}
+				/>
+			</div>
 			</div>{/* /dockContentRef */}
 		</div>
 
@@ -995,136 +1206,118 @@ export default function AnnotationToolbar({
 											onCloseSettings={() => toolFlyout.setOpen(false)}
 										/>
 									)}
-									{activeTool && !["paint", "erase", "scissors", "pointSegment", "boxSegment"].includes(activeTool) && renderFlyout(activeTool, handleToolApplied, () => toolFlyout.setOpen(false), setGuidedControls)}
+									{activeTool && !["paint", "erase", "scissors", "pointSegment", "boxSegment", "lassoSegment", "scribbleSegment"].includes(activeTool) && renderFlyout(activeTool, handleToolApplied, () => toolFlyout.setOpen(false), setGuidedControls)}
 								</div>
 							</div>
 						</div>
 					</div>
 				)}
 			</FlyoutPanel>
+			{/* AI segment flyout (spec §2): exactly three options, each described in
+			    plain English. No internal model/implementation names anywhere. */}
+			<FlyoutPanel
+				open={hasActiveTarget && aiFlyout.open}
+				anchorRef={aiFlyout.anchorRef}
+				panelRef={aiFlyout.panelRef}
+				placement="below"
+				minWidth={200}
+				anchorKey="__ai"
+			>
+				<div className="atb-flyout__col atb-flyout__col--menu">
+					{refinePanelOpen && onRefineWithModel ? (
+						<RefineFlyout
+							classLabel={structures?.find((item) => item.id === activeStructureId)?.label ?? "this class"}
+							refine={onRefineWithModel}
+							onApplied={() => { setRefinePanelOpen(false); aiFlyout.setOpen(false); }}
+						/>
+					) : (
+						<>
+							<div className="atb-menu-section">Segment with AI</div>
+							{hasTargetSegmentation && onRefineWithModel && modelToolOffered("refineSegment", interactiveCaps) && (
+								<MenuRow
+									label="Refine with model"
+									disabled={!!aiRunBusy}
+									rightSection={<IconSparkles size={16} aria-hidden="true" />}
+									onClick={() => setRefinePanelOpen(true)}
+								/>
+							)}
+							<MenuColumn>
+								{AI_FLYOUT_OPTIONS.map((id) => (
+									<ToolRow
+										key={id}
+										id={id}
+										active={activeTool === id}
+										onSelect={() => selectFromFlyout(id)}
+										registerRef={(el) => { flyoutRowRefs.current[id] = el; }}
+										pinned={pinnedTools.includes(id)}
+										onTogglePin={() => togglePin(id)}
+									/>
+								))}
+							</MenuColumn>
+						</>
+					)}
+				</div>
+			</FlyoutPanel>
+
+			{/* Edit flyout is temporarily disabled with the Edit/Draw trigger above.
+			    Keep this implementation intact for future restoration. */}
+			{showAdvancedEditControls && (
+			<FlyoutPanel
+				open={enabled && editFlyout.open}
+				anchorRef={editFlyout.anchorRef}
+				panelRef={editFlyout.panelRef}
+				placement="below"
+				minWidth={200}
+				anchorKey="__edit"
+			>
+				<div className="atb-flyout__col atb-flyout__col--menu">
+					{EDIT_SECTIONS.map((section) => {
+						const availableTools = section.tools.filter((id) =>
+							hasTargetSegmentation || id === "paint" || id === "erase",
+						);
+						if (availableTools.length === 0) return null;
+						const rows = (
+							<MenuColumn>
+								{availableTools.map((id) => (
+									<ToolRow
+										key={id}
+										id={id}
+										active={activeTool === id}
+										onSelect={() => selectFromFlyout(id)}
+										registerRef={(el) => { flyoutRowRefs.current[id] = el; }}
+										pinned={pinnedTools.includes(id)}
+										onTogglePin={() => togglePin(id)}
+									/>
+								))}
+							</MenuColumn>
+						);
+						if (section.collapsed) {
+							return (
+								<GrandchildRow key={section.title} label={section.title}>
+									{rows}
+								</GrandchildRow>
+							);
+						}
+						return (
+							<div key={section.title} className="atb-flyout__section atb-flyout__section--tight">
+								<div className="atb-menu-section">{section.title}</div>
+								{rows}
+							</div>
+						);
+					})}
+				</div>
+			</FlyoutPanel>
+			)}
 		</div>{/* /.atb-shell */}
-
-		{open && pickClassHintOpen && pickClassHintRect && (
-			<>
-				{/* Traces the live popup rect so it stays aligned if the popup is
-				    dragged or resized while showing. */}
-				<div
-					aria-hidden="true"
-					style={{
-						position: "fixed",
-						top: pickClassHintRect.top,
-						left: pickClassHintRect.left - 3,
-						width: pickClassHintRect.width + 6,
-						height: pickClassHintRect.height + 3,
-						border: "2px dashed var(--jhu-blue-accent, #68ACE5)",
-						borderRadius: 12,
-						pointerEvents: "none",
-						zIndex: 120,
-						boxShadow: "0 0 0 4000px rgba(0,0,0,0.35)",
-					}}
-				/>
-				<div
-					role="dialog"
-					aria-label="Pick a class first"
-					style={{
-						position: "fixed",
-						top: pickClassHintRect.top,
-						left: Math.max(12, pickClassHintRect.left - 300),
-						width: 260,
-						background: "#16181d",
-						border: "1px solid rgba(255,255,255,0.14)",
-						borderRadius: 12,
-						boxShadow: "0 18px 44px -12px rgba(0,0,0,0.75)",
-						padding: "14px 16px",
-						zIndex: 121,
-						color: "#fff",
-					}}
-				>
-					<div style={{ fontSize: 13, lineHeight: 1.5, color: "rgba(255,255,255,0.9)" }}>
-						Select an existing class or create a custom one to start annotating.
-					</div>
-					<button
-						type="button"
-						onClick={dismissPickClassHint}
-						style={{
-							marginTop: 12,
-							width: "100%",
-							background: "#fff",
-							color: "#08090b",
-							border: "none",
-							borderRadius: 8,
-							fontSize: 12.5,
-							fontWeight: 700,
-							padding: "8px 0",
-							cursor: "pointer",
-						}}
-					>
-						Got it
-					</button>
-				</div>
-			</>
-		)}
-
-		{open && guidedHintOpen && guidedHintRect && (
-			<>
-				{/* Same dashed-spotlight treatment as the pick-class/first-target
-				    hints above, but wrapping the Continue/Start over/Exit cluster
-				    itself so it's obvious which controls the card is describing. */}
-				<div
-					aria-hidden="true"
-					style={{
-						position: "fixed",
-						top: guidedHintRect.top - 8,
-						left: guidedHintRect.left - 8,
-						width: guidedHintRect.width + 16,
-						height: guidedHintRect.height + 16,
-						border: "2px dashed var(--jhu-blue-accent, #68ACE5)",
-						borderRadius: 12,
-						pointerEvents: "none",
-						zIndex: 120,
-						boxShadow: "0 0 0 4000px rgba(0,0,0,0.35)",
-					}}
-				/>
-				<div
-					role="dialog"
-					aria-label="Guided flow controls"
-					style={{
-						position: "fixed",
-						top: guidedHintRect.bottom + 10,
-						left: Math.max(12, Math.min(guidedHintRect.left, window.innerWidth - 292)),
-						width: 260,
-						background: "#16181d",
-						border: "1px solid rgba(255,255,255,0.14)",
-						borderRadius: 12,
-						boxShadow: "0 18px 44px -12px rgba(0,0,0,0.75)",
-						padding: "14px 16px",
-						zIndex: 121,
-						color: "#fff",
-					}}
-				>
-					<div style={{ fontSize: 13, lineHeight: 1.5, color: "rgba(255,255,255,0.9)" }}>
-						{guidedHintText}
-					</div>
-					<button
-						type="button"
-						onClick={dismissGuidedHint}
-						style={{
-							marginTop: 12,
-							width: "100%",
-							background: "#fff",
-							color: "#08090b",
-							border: "none",
-							borderRadius: 8,
-							fontSize: 12.5,
-							fontWeight: 700,
-							padding: "8px 0",
-							cursor: "pointer",
-						}}
-					>
-						Got it
-					</button>
-				</div>
-			</>
+		{open && tourStep !== null && (
+			<AnnotationOnboarding
+				step={tourStep}
+				targetRects={tourTargets.rects}
+				fallbackReason={tourTargets.reason}
+				onSkip={finishTour}
+				onBack={() => setTourStep((step) => step === null ? null : Math.max(0, step - 1))}
+				onNext={() => tourStep === ONBOARDING_STEPS.length - 1 ? finishTour() : setTourStep(tourStep + 1)}
+			/>
 		)}
 
 		{/* Small blue rectangle pinned near the cursor when Continue is

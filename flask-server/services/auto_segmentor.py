@@ -1,5 +1,6 @@
 import contextlib
 import os
+import sys
 import uuid
 import signal
 import subprocess
@@ -8,6 +9,7 @@ import csv
 import shlex
 import shutil
 import threading
+import time
 from dotenv import load_dotenv
 
 from services import gpu_workers
@@ -267,6 +269,60 @@ def _tracked_run(cmd, check=False, capture_output=False, **kwargs):
     return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
 
+_OUTPUT_TAIL_CHARS = 2000
+# A model command that fails this soon after it starts has failed to start (a hiccup on the shared GPU), not
+# failed on the scan: such a run is repeated once.
+QUICK_FAILURE_SECONDS = 30
+QUICK_FAILURE_RETRY_DELAY = 3
+
+
+def _output_tail(error: subprocess.CalledProcessError) -> str:
+    """The end of what a failed command printed (stdout and stderr), as text."""
+    parts = []
+    for chunk in (error.output, error.stderr):
+        if chunk:
+            parts.append(chunk.decode("utf-8", "replace") if isinstance(chunk, bytes) else str(chunk))
+    return "".join(parts).strip()[-_OUTPUT_TAIL_CHARS:]
+
+
+def _log_failed_output(error: subprocess.CalledProcessError) -> None:
+    """Put the model's own error text in the server log. The job's error message keeps only the exit code, so
+    without this the reason a run failed was thrown away."""
+    captured = error.output is not None or error.stderr is not None
+    tail = _output_tail(error) or (
+        "(it printed nothing)" if captured else "(not captured here: it is printed in the lines above this one)"
+    )
+    print(
+        f"[ERROR] command exited with code {error.returncode}: {str(error.cmd)[:300]}\n"
+        f"Its last output:\n{tail}",
+        flush=True,
+    )
+
+
+def _run_model_command(cmd, **kwargs):
+    """``_tracked_run`` for a model command, with one repeat when it fails within seconds of starting.
+
+    The failures seen on the live site were R-Super and Atlas-Net runs ending in 4 to 8 seconds, on a scan that
+    ran fine minutes later. A run that already worked for a while, or that the user cancelled, is never repeated.
+    """
+    started = time.monotonic()
+    try:
+        return _tracked_run(cmd, **kwargs)
+    except subprocess.CalledProcessError as first:
+        _log_failed_output(first)
+        if time.monotonic() - started > QUICK_FAILURE_SECONDS or _current_session_cancelled():
+            raise
+        print(f"[INFO] the command failed within {QUICK_FAILURE_SECONDS}s of starting; running it once more", flush=True)
+        time.sleep(QUICK_FAILURE_RETRY_DELAY)
+        if _current_session_cancelled():
+            raise
+        try:
+            return _tracked_run(cmd, **kwargs)
+        except subprocess.CalledProcessError as second:
+            _log_failed_output(second)
+            raise
+
+
 def cancel_session(session_id):
     """Best-effort kill of one session's inference subprocess (SIGTERM the
     process group, SIGKILL 5s later if it ignores that). Returns True if a
@@ -386,6 +442,16 @@ def _env_command(env_name, binary="python"):
     envs_dir = os.path.expanduser(
         os.getenv("CONDA_ENVS_DIR", "").strip() or "~/.conda/envs"
     )
+    # Windows: envs/suprem/python.exe or Scripts/python.exe, not bin/python
+    if os.name == "nt":
+        for cand in [os.path.join(envs_dir, env_name, binary),
+                     os.path.join(envs_dir, env_name, f"{binary}.exe"),
+                     os.path.join(envs_dir, env_name, "Scripts", binary),
+                     os.path.join(envs_dir, env_name, "Scripts", f"{binary}.exe"),
+                     os.path.join(envs_dir, env_name, "bin", binary),
+                     os.path.join(envs_dir, env_name, "bin", f"{binary}.exe")]:
+            if os.path.exists(cand):
+                return shlex.quote(cand)
     direct = os.path.join(envs_dir, env_name, "bin", binary)
     if os.path.exists(direct):
         return shlex.quote(direct)
@@ -453,11 +519,10 @@ def _run_auto_segmentation(input_path, session_dir, model, session_id=None, on_s
                 _cancelled_sessions.discard(session_id)
                 _active_sessions[session_id] = token if token is not None else object()
         if on_start is not None:
-            try:
-                if on_start() is False:
-                    return None
-            except Exception as e:
-                print(f"[on_start] callback error for {session_id}: {e}")
+            # The callback enforces cancellation and persists the running stage.
+            # If either check fails, never start an untracked model process.
+            if on_start() is False:
+                return None
         if session_id:
             bind_session(session_id)
         # GPU models may run on a remote worker (services/gpu_workers.py).
@@ -485,8 +550,8 @@ def _run_auto_segmentation(input_path, session_dir, model, session_id=None, on_s
             return _run_openvae_inference(input_path=input_path, session_dir=session_dir)
         elif model == 'MedFormer':
             return _run_medformer_inference(input_path=input_path, session_dir=session_dir)
-        elif model == 'R-Super':
-            return _run_rsuper_inference(input_path=input_path, session_dir=session_dir)
+        elif model in RSUPER_VARIANTS:
+            return _run_rsuper_inference(input_path=input_path, session_dir=session_dir, model=model)
         elif model == 'Atlas-Net':
             conda_path = _resolve_conda_activate_path()
             return _run_atlasnet_inference(
@@ -528,6 +593,12 @@ _VIEWER_LABELS = {
     "intestine": 29, "renal_vein_left": 30, "renal_vein_right": 31, "cbd_stent": 32,
     # LesionSegmenter extra lesion classes (pancreatic_lesion already at 22)
     "liver_lesion": 33, "kidney_lesion": 34, "colon_lesion": 35,
+    # CancerVerse tumor types and the AbdomenAtlas structures added later: same ids as
+    # services/label_scheme.VIEWER_LABELS (the canonical table).
+    "stomach_lesion": 36, "adrenal_gland_lesion": 37, "bladder_lesion": 38,
+    "prostate_lesion": 39, "esophagus_lesion": 40, "spleen_lesion": 41,
+    "uterus_lesion": 42, "duodenum_lesion": 43, "gallbladder_lesion": 44,
+    "esophagus": 45, "rectum": 46, "portal_vein_and_splenic_vein": 49,
 }
 
 # ePAI model label → viewer label (all 25 classes from dataset.json)
@@ -576,40 +647,52 @@ _ATLASNET_TO_VIEWER = {
     13: _VIEWER_LABELS["pancreas"],
     14: _VIEWER_LABELS["pancreatic_duct"],
     15: _VIEWER_LABELS["superior_mesenteric_artery"],
-    16: _VIEWER_LABELS["colon"],              # intestine (small intestine)
+    16: _VIEWER_LABELS["intestine"],
     17: _VIEWER_LABELS["spleen"],
     18: _VIEWER_LABELS["stomach"],
     19: _VIEWER_LABELS["veins"],
-    20: _VIEWER_LABELS["veins"],              # renal_vein_left
-    21: _VIEWER_LABELS["veins"],              # renal_vein_right
-    # 22: cbd_stent — no viewer equivalent
+    20: _VIEWER_LABELS["renal_vein_left"],
+    21: _VIEWER_LABELS["renal_vein_right"],
+    22: _VIEWER_LABELS["cbd_stent"],
     23: _VIEWER_LABELS["pancreatic_lesion"],  # pancreatic_pdac
     24: _VIEWER_LABELS["pancreatic_lesion"],  # pancreatic_cyst
     25: _VIEWER_LABELS["pancreatic_lesion"],  # pancreatic_pnet
 }
 
-# SuPreM model label → viewer label
+# SuPreM model label → viewer label (32-class AbdomenAtlas1.1, liver 6→14 anchor)
+# Raw 5 esophagus has no viewer slot → omitted (treated as background).
 _SUPREM_TO_VIEWER = {
     1: _VIEWER_LABELS["spleen"],
     2: _VIEWER_LABELS["kidney_right"],
     3: _VIEWER_LABELS["kidney_left"],
     4: _VIEWER_LABELS["gall_bladder"],
-    6: _VIEWER_LABELS["liver"],
+    6: _VIEWER_LABELS["liver"],  # anchor: raw 6 must be present to be SuPreM raw
     7: _VIEWER_LABELS["stomach"],
     8: _VIEWER_LABELS["aorta"],
     9: _VIEWER_LABELS["postcava"],
+    10: _VIEWER_LABELS["veins"],  # portal vein and splenic vein → veins
     11: _VIEWER_LABELS["pancreas"],
     12: _VIEWER_LABELS["adrenal_gland_right"],
     13: _VIEWER_LABELS["adrenal_gland_left"],
     14: _VIEWER_LABELS["duodenum"],
+    15: _VIEWER_LABELS["veins"],  # hepatic vessel → veins
     16: _VIEWER_LABELS["lung_right"],
     17: _VIEWER_LABELS["lung_left"],
     18: _VIEWER_LABELS["colon"],
+    19: _VIEWER_LABELS["intestine"],
+    20: _VIEWER_LABELS["colon"],  # rectum → colon (no viewer rectum)
     21: _VIEWER_LABELS["bladder"],
     22: _VIEWER_LABELS["prostate"],
     23: _VIEWER_LABELS["femur_left"],
     24: _VIEWER_LABELS["femur_right"],
     25: _VIEWER_LABELS["celiac_artery"],
+    26: _VIEWER_LABELS["kidney_lesion"],      # kidney tumor → kidney_lesion
+    27: _VIEWER_LABELS["liver_lesion"],       # liver tumor → liver_lesion
+    28: _VIEWER_LABELS["pancreatic_lesion"],  # pancreas tumor → pancreatic_lesion
+    29: _VIEWER_LABELS["liver_lesion"],       # hepatic vessel tumor → liver_lesion
+    30: _VIEWER_LABELS["liver_lesion"],       # lung tumor → liver_lesion (no viewer lung lesion)
+    31: _VIEWER_LABELS["colon_lesion"],       # colon tumor → colon_lesion
+    32: _VIEWER_LABELS["kidney_lesion"],      # kidney cyst → kidney_lesion
 }
     
     # MedIA-Agentic Organs model (cads551) label → viewer label
@@ -644,6 +727,60 @@ _MEDIA_AGENTIC_VERTEBRAE_TO_VIEWER = {
     6: 38, 7: 39, 8: 40, 9: 41, 10: 42, 11: 43, 12: 44, 13: 45, 14: 46, 15: 47, 16: 48, 17: 49,  # T12-T1
     18: 50, 19: 51, 20: 52, 21: 53, 22: 54, 23: 55, 24: 56,  # C7-C1
 }
+
+
+def _is_suprem_raw(nii_path: str) -> bool:
+    """Guards SuPreM remap: raw SuPreM always has liver=6 (viewer liver=14)."""
+    try:
+        import nibabel as nib
+        import numpy as np
+        img = nib.load(nii_path)
+        uniq = set(map(int, np.unique(np.asarray(img.dataobj).astype(int, copy=False))))
+        return 6 in uniq
+    except Exception:
+        return False
+
+
+def remap_suprem_file(nii_path: str) -> bool:
+    """Remap a single combined_labels.nii.gz if it is still SuPreM raw. Returns True if remapped."""
+    if not os.path.exists(nii_path):
+        return False
+    if not _is_suprem_raw(nii_path):
+        return False
+    _remap_combined_labels(nii_path, _SUPREM_TO_VIEWER)
+    # mtime bump so downstream cache/mesh invalidation sees a change
+    try:
+        os.utime(nii_path, None)
+    except Exception:
+        pass
+    return True
+
+
+def fix_all_suprem_labels(root_dir: str = None) -> int:
+    """Walk sessions and remap any lingering SuPreM raw combined_labels. Returns count remapped."""
+    import glob
+    if root_dir is None:
+        # sessions dir next to flask-server or from env
+        root_dir = os.getenv("SESSIONS_DIR_PATH", "sessions")
+        # try relative to this file
+        cand = os.path.join(os.path.dirname(os.path.dirname(__file__)), root_dir)
+        if os.path.isdir(cand):
+            root_dir = cand
+    count = 0
+    for nii_path in glob.glob(os.path.join(root_dir, "**", "combined_labels.nii.gz"), recursive=True):
+        try:
+            if remap_suprem_file(nii_path):
+                count += 1
+        except Exception as e:
+            print(f"[fix_all_suprem_labels] failed {nii_path}: {e}")
+    # also cover suprem native outputs
+    for nii_path in glob.glob(os.path.join(root_dir, "**", "suprem", "**", "combined_labels.nii.gz"), recursive=True):
+        try:
+            if remap_suprem_file(nii_path):
+                count += 1
+        except Exception as e:
+            print(f"[fix_all_suprem_labels] failed {nii_path}: {e}")
+    return count
 
 # LesionSegmenter model label -> viewer label (43-class PanTS label space).
 # Only classes with a confident 1:1 match in the viewer's scheme are mapped.
@@ -683,24 +820,139 @@ _LESIONSEG_TO_VIEWER = {
     42: _VIEWER_LABELS["colon_lesion"],
 }
 
+# Every model whose raw output _remap_combined_labels rewrites into viewer ids,
+# with the map it uses. The in-process runners below, the pull-worker queue and
+# the session organ stats all go by this one table. Models missing from it keep
+# their output as written, in-process and from a pull worker alike.
+MODEL_TO_VIEWER = {
+    "ePAI": _EPAI_TO_VIEWER,
+    "Atlas-Net": _ATLASNET_TO_VIEWER,
+    "SuPreM": _SUPREM_TO_VIEWER,
+    "MedIA-Agentic-Organs": _MEDIA_AGENTIC_ORGANS_TO_VIEWER,
+    "MedIA-Agentic-Vertebrae": _MEDIA_AGENTIC_VERTEBRAE_TO_VIEWER,
+    "LesionSegmenter": _LESIONSEG_TO_VIEWER,
+}
+
 
 def _remap_combined_labels(nii_path: str, label_map: dict) -> None:
-    """Remap integer labels in a NIfTI file in-place to match the viewer's scheme."""
+    """Remap integer labels in a NIfTI file in-place to match the viewer's scheme. Idempotent."""
     import nibabel as nib
     import numpy as np
+    # SuPreM guard: don't double-remap viewer data
+    if label_map is _SUPREM_TO_VIEWER and not _is_suprem_raw(nii_path):
+        return
     img = nib.load(nii_path)
-    data = np.asarray(img.dataobj).copy()
-    remapped = np.zeros_like(data)
+    data = np.asarray(img.dataobj)
+    # generic idempotency: if none of the src labels are present, already remapped
+    try:
+        uniq = set(map(int, np.unique(data.astype(int, copy=False))))
+    except Exception:
+        uniq = set()
+    if not any(src in uniq for src in label_map):
+        return
+    data_copy = np.asarray(img.dataobj).copy()
+    remapped = np.zeros_like(data_copy)
     for src, dst in label_map.items():
-        remapped[data == src] = dst
-    nib.save(nib.Nifti1Image(remapped, img.affine, img.header), nii_path)
+        remapped[data_copy == src] = dst
+    out = nib.Nifti1Image(remapped, img.affine, img.header)
+    nib.save(out, nii_path)
+    try:
+        os.utime(nii_path, None)
+    except Exception:
+        pass
 
+
+def _resample_seg_to_ct_grid(seg_path: str, ct_path: str) -> None:
+    """Resample a segmentation NIfTI to match the CT's voxel grid (in-place).
+
+    SuPreM's MONAI pipeline resamples the CT to 1.5mm isotropic spacing and
+    crops the foreground before inference. MONAI's Invertd fails silently in
+    SuPreM for dynamically added keys, so the output NIfTI has the cropped
+    1.5mm grid but is incorrectly stamped with the original CT affine.
+
+    Because of CropForegroundd, a simple zoom() is incorrect (the origin shifts).
+    We must reconstruct the transform trace by running a forward pass on the CT,
+    wrap the segmentation in a MetaTensor, and run Invertd.
+    """
+    import nibabel as nib
+    import numpy as np
+
+    if not os.path.exists(seg_path) or not os.path.exists(ct_path):
+        return
+
+    seg_nii = nib.load(seg_path)
+    ct_nii = nib.load(ct_path)
+
+    seg_shape = seg_nii.shape[:3]
+    ct_shape = ct_nii.shape[:3]
+
+    if seg_shape == ct_shape:
+        return  # already aligned, nothing to do
+
+    print(f"[resample] Seg {seg_shape} != CT {ct_shape}, resampling to CT grid via MONAI Invertd")
+
+    import torch
+    from monai.transforms import Compose, LoadImaged, Orientationd, Spacingd, CropForegroundd, ScaleIntensityRanged, EnsureChannelFirstd, Invertd
+    from monai.data import MetaTensor
+
+    val_transforms = Compose([
+        LoadImaged(keys=['image']),
+        EnsureChannelFirstd(keys=['image'], channel_dim='no_channel'),
+        Orientationd(keys=['image'], axcodes='RAS'),
+        Spacingd(keys=['image'], pixdim=(1.5, 1.5, 1.5), mode='bilinear'),
+        ScaleIntensityRanged(keys=['image'], a_min=-175, a_max=250, b_min=0.0, b_max=1.0, clip=True),
+        CropForegroundd(keys=['image'], source_key='image'),
+    ])
+
+    data = {'image': ct_path}
+    transformed = val_transforms(data)
+
+    seg_data = np.asarray(seg_nii.dataobj).astype(np.uint8)
+
+    # Check if sizes match the crop
+    cropped_shape = transformed['image'].shape[1:]
+    if seg_data.shape != cropped_shape:
+        print(f"[resample] WARNING: seg shape {seg_data.shape} != cropped CT shape {cropped_shape}")
+        # Crop or pad to match
+        padded = np.zeros(cropped_shape, dtype=np.uint8)
+        mx = min(seg_data.shape[0], cropped_shape[0])
+        my = min(seg_data.shape[1], cropped_shape[1])
+        mz = min(seg_data.shape[2], cropped_shape[2])
+        padded[:mx, :my, :mz] = seg_data[:mx, :my, :mz]
+        seg_data = padded
+
+    pseudo_label = MetaTensor(
+        torch.from_numpy(seg_data).unsqueeze(0),
+        affine=transformed['image'].affine,
+        applied_operations=transformed['image'].applied_operations
+    )
+    transformed['pseudo_label'] = pseudo_label
+
+    invertd_transforms = Compose([
+        Invertd(keys='pseudo_label', transform=val_transforms, orig_keys='image', nearest_interp=True)
+    ])
+
+    inverted = invertd_transforms(transformed)
+    inverted_tensor = inverted['pseudo_label']
+
+    if isinstance(inverted_tensor, torch.Tensor):
+        inverted_tensor = inverted_tensor.cpu().numpy()
+
+    out_nii = nib.Nifti1Image(inverted_tensor[0].astype(np.uint8), inverted['pseudo_label'].affine.numpy())
+    nib.save(out_nii, seg_path)
+    print(f"[resample] Resampled seg saved: {out_nii.shape}, unique labels: {np.unique(inverted_tensor)}")
 
 def _stage_nifti_gz(input_path: str, dest_path: str) -> None:
-    """Point dest_path (always *_0000.nii.gz or ct.nii.gz) at input_path.
+    """Make dest_path (always *_0000.nii.gz or ct.nii.gz) hold input_path's CT.
 
-    input_path is usually already gzip-compressed, so a symlink is enough --
-    cheap, no copy of a multi-hundred-MB CT. But uploads that arrive as a
+    input_path is usually already gzip-compressed, so it is hard-linked --
+    cheap, no copy of a multi-hundred-MB CT. It is not symlinked: the session
+    folder is copied to a GPU worker (services/gpu_workers.py), and a symlink
+    to a scan that lives outside that folder (the pipeline layout keeps the
+    scan one level up) is dangling there, so nnU-Net reports "0 cases to
+    predict", exits 0 and the job fails with "output not found". rsync ships a
+    hard link's bytes. A copy is the fallback (scan on another filesystem, or
+    a link the OS refuses). But uploads that arrive as a
     bare .nii (e.g. the local-NIfTI picker) are NOT gzipped; symlinking one
     of those under a .gz-suffixed name promises gzip bytes that aren't
     there, and every reader (nibabel, SimpleITK) fails with "not a gzip
@@ -710,7 +962,11 @@ def _stage_nifti_gz(input_path: str, dest_path: str) -> None:
     if os.path.lexists(dest_path):
         os.remove(dest_path)
     if input_path.endswith(".gz"):
-        os.symlink(os.path.abspath(input_path), dest_path)
+        src = os.path.abspath(input_path)
+        try:
+            os.link(src, dest_path)
+        except OSError:
+            shutil.copy2(src, dest_path)
     else:
         import nibabel as nib
         nib.save(nib.load(input_path), dest_path)
@@ -758,6 +1014,9 @@ def _ensure_output_csv_template(output_csv_path: str, case_id: str):
 
 
 def _run_epai_inference(input_path: str, session_dir: str, conda_path: str, epai_env_name: str, fallback_script_path: str):
+    # ePAI's custom exporter gates BOTH its mask and measurement CSV on this
+    # flag. Without it the CLI can exit 0 after prediction but write no result.
+    # This applies to ePAI, not to the separate Atlas/LesionSegmenter CLIs.
     case_id = _normalize_case_id(input_path)
 
     epai_workspace = os.path.join(session_dir, "epai")
@@ -822,6 +1081,7 @@ def _run_epai_inference(input_path: str, session_dir: str, conda_path: str, epai
                 f"-f all "
                 f"--input_csv {shlex.quote(input_csv_path)} "
                 f"--output_csv {shlex.quote(output_csv_path)} "
+                f"--save_probabilities "
                 f"--continue_prediction "
                 f"-npp {shlex.quote(os.getenv('EPAI_NPP', '3'))} "
                 f"-nps {shlex.quote(os.getenv('EPAI_NPS', '3'))} "
@@ -867,6 +1127,7 @@ def _run_epai_inference(input_path: str, session_dir: str, conda_path: str, epai
                     f"-f all "
                     f"--input_csv {shlex.quote(input_csv_path)} "
                     f"--output_csv {shlex.quote(output_csv_path)} "
+                    f"--save_probabilities "
                     f"--continue_prediction "
                     f"-npp {shlex.quote(os.getenv('EPAI_NPP', '3'))} "
                     f"-nps {shlex.quote(os.getenv('EPAI_NPS', '3'))} "
@@ -885,6 +1146,7 @@ def _run_epai_inference(input_path: str, session_dir: str, conda_path: str, epai
                 check=True,
             )
         except subprocess.CalledProcessError as e:
+            _log_failed_output(e)
             raise RuntimeError(
                 "ePAI inference command failed"
                 f"\nCommand: {full_cmd}"
@@ -932,9 +1194,50 @@ def _run_suprem_inference(input_path: str, session_dir: str) -> str:
         "/home/visitor/suprem_native/workspace/SuPreM/pretrained_checkpoints/supervised_suprem_unet_2100.pth",
     )
     conda_env = os.getenv("CONDA_ENV_SUPREM", "suprem")
-    conda_exe = _resolve_conda_exe()
     selected_gpu = get_least_used_gpu()
     inputs_dir = os.path.join(suprem_workspace, "inputs")
+
+    # Windows or SUPREM_USE_DIRECT_PYTHON=true -> use direct python, not conda
+    use_direct_python = os.name == "nt" or os.getenv("SUPREM_USE_DIRECT_PYTHON", "false").lower() == "true"
+    if use_direct_python:
+        inference_args = [
+            "-W", "ignore", os.path.join(suprem_src, "inference.py"),
+            "--data_root_path", inputs_dir,
+            "--save_dir", output_dir,
+            "--checkpoint", checkpoint,
+            "--backbone", "unet",
+            "--suprem",
+            "--store_result",
+        ]
+        full_cmd = [sys.executable, *inference_args]
+        print(f"[INFO] Running SuPreM native inference (direct python)")
+        print(full_cmd)
+        try:
+            child_env = os.environ.copy()
+            child_env["CUDA_VISIBLE_DEVICES"] = selected_gpu
+            # Direct Python stays local and shares the worker-enabled GPU queue.
+            gpu_slot = _local_gpu_slot(_current_session_cancelled) if gpu_workers.enabled() else contextlib.nullcontext()
+            with gpu_slot:
+                _note_run(getattr(_thread_session, "sid", None), gpu_workers._local_hostname())
+                _tracked_run(full_cmd, check=True, cwd=suprem_src, env=child_env)
+        except subprocess.CalledProcessError as e:
+            _log_failed_output(e)
+            raise RuntimeError(
+                f"SuPreM inference failed\nCommand: {full_cmd}\nExit code: {e.returncode}"
+            ) from e
+        # direct path done, skip conda branch
+        case_output = os.path.join(output_dir, "ct")
+        if not os.path.isdir(case_output):
+            raise RuntimeError(f"SuPreM output directory not found: {case_output}")
+        combined_label_path = os.path.join(case_output, "combined_labels.nii.gz")
+        if os.path.exists(combined_label_path):
+            flask_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+            script_path = os.path.join(flask_dir, "scripts", "postprocess_suprem.py")
+            _tracked_run(
+                [sys.executable, script_path, combined_label_path, ct_link, flask_dir],
+                check=True
+            )
+        return case_output
 
     full_cmd = (
         f"CUDA_VISIBLE_DEVICES={shlex.quote(selected_gpu)} "
@@ -953,6 +1256,7 @@ def _run_suprem_inference(input_path: str, session_dir: str) -> str:
         _tracked_run(full_cmd, shell=True, executable="/bin/bash", check=True,
                      cwd=suprem_src)
     except subprocess.CalledProcessError as e:
+        _log_failed_output(e)
         raise RuntimeError(
             f"SuPreM inference failed\nCommand: {full_cmd}\nExit code: {e.returncode}"
         ) from e
@@ -963,9 +1267,35 @@ def _run_suprem_inference(input_path: str, session_dir: str) -> str:
 
     combined_label_path = os.path.join(case_output, "combined_labels.nii.gz")
     if os.path.exists(combined_label_path):
-        _remap_combined_labels(combined_label_path, _SUPREM_TO_VIEWER)
+        flask_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+        script_path = os.path.join(flask_dir, "scripts", "postprocess_suprem.py")
+        _tracked_run(
+            [sys.executable, script_path, combined_label_path, ct_link, flask_dir],
+            check=True
+        )
 
     return case_output
+
+
+def _validate_volume_grid(reference_path: str, result_path: str):
+    """Require a finite 3-D result on the input's physical grid; never resample silently."""
+    import nibabel as nib
+    import numpy as np
+
+    reference = nib.load(reference_path)
+    result = nib.load(result_path)
+    if (len(result.shape) != 3 or reference.shape[:3] != result.shape
+            or any(size != 1 for size in reference.shape[3:])):
+        raise RuntimeError("Processing output does not match the input CT dimensions")
+    if not np.allclose(reference.affine, result.affine, rtol=0, atol=1e-5):
+        raise RuntimeError("Processing output does not match the input CT spatial coordinates")
+    # Read slabs rather than materializing another whole CT alongside inference.
+    for z in range(0, result.shape[2], 16):
+        if _current_session_cancelled():
+            raise RuntimeError("Inference cancelled")
+        if not np.isfinite(np.asarray(result.dataobj[:, :, z:z + 16])).all():
+            raise RuntimeError("Processing output contains non-finite voxel values")
+    return result
 
 
 def _run_openvae_inference(input_path: str, session_dir: str) -> str:
@@ -981,28 +1311,37 @@ def _run_openvae_inference(input_path: str, session_dir: str) -> str:
 
     openvae_src = os.getenv("OPENVAE_SRC_PATH", "/home/visitor/openvae")
     checkpoint = os.getenv("OPENVAE_CHECKPOINT_PATH",
-                           "/home/visitor/openvae/ckpt/OpenVAE-3D-4x-patch64-10K/autoencoder_best.pt")
+                           os.path.join(openvae_src, "ckpt", "OpenVAE-3D-4x-patch64-10K", "autoencoder_best.pt"))
     conda_env = os.getenv("CONDA_ENV_OPENVAE", "openvae")
-    conda_exe = _resolve_conda_exe()
-    selected_gpu = get_least_used_gpu()
-
     inference_script = os.path.join(openvae_src, "test", "test_3dvae.py")
-
-    # Use fine-tuned OpenVAE weights if present; fall back to public MAISI checkpoint
-    use_maisi_fallback = not os.path.exists(checkpoint)
-    if use_maisi_fallback:
-        print(f"[INFO] OpenVAE checkpoint not found at {checkpoint}; using --maisi_ckpt (public MONAI MAISI autoencoder)")
-        ckpt_arg = "--maisi_ckpt"
-        patch_arg = "--patch_size 80 80 80"
-    else:
-        ckpt_arg = f"--checkpoint {shlex.quote(checkpoint)}"
-        patch_arg = "--patch_size 64 64 64"
+    if not os.path.isfile(inference_script):
+        raise RuntimeError("OpenVAE inference source is not installed")
+    if not os.path.isfile(checkpoint):
+        raise RuntimeError("OpenVAE weights are not installed. Configure OPENVAE_CHECKPOINT_PATH; a different model will not be substituted.")
+    # The upload API accepts NIfTI headers with trailing singleton dimensions.
+    # OpenVAE's reader expects exactly H,W,D. Normalize a separate input copy,
+    # leaving the original uploaded file and its attenuation values untouched.
+    import nibabel as nib
+    import numpy as np
+    source_image = nib.load(input_path)
+    model_input = input_path
+    if len(source_image.shape) > 3:
+        if any(size != 1 for size in source_image.shape[3:]):
+            raise RuntimeError("OpenVAE requires a single 3-D CT volume")
+        model_input = os.path.join(session_dir, "openvae_input_3d.nii.gz")
+        nib.save(nib.Nifti1Image(
+            np.asanyarray(source_image.dataobj).reshape(source_image.shape[:3]),
+            source_image.affine, source_image.header,
+        ), model_input)
+    selected_gpu = get_least_used_gpu()
+    ckpt_arg = f"--checkpoint {shlex.quote(checkpoint)}"
+    patch_arg = "--patch_size 64 64 64"
 
     full_cmd = (
         f"CUDA_VISIBLE_DEVICES={shlex.quote(selected_gpu)} "
         f"{_env_command(conda_env)} "
         f"{shlex.quote(inference_script)} "
-        f"--input {shlex.quote(os.path.abspath(input_path))} "
+        f"--input {shlex.quote(os.path.abspath(model_input))} "
         f"{ckpt_arg} "
         f"--output {shlex.quote(output_path)} "
         f"{patch_arg} "
@@ -1012,6 +1351,7 @@ def _run_openvae_inference(input_path: str, session_dir: str) -> str:
     try:
         _tracked_run(full_cmd, shell=True, executable="/bin/bash", check=True, cwd=openvae_src)
     except subprocess.CalledProcessError as e:
+        _log_failed_output(e)
         raise RuntimeError(
             f"OpenVAE inference failed\nCommand: {full_cmd}\nExit code: {e.returncode}"
         ) from e
@@ -1019,7 +1359,26 @@ def _run_openvae_inference(input_path: str, session_dir: str) -> str:
     if not os.path.exists(output_path):
         raise RuntimeError(f"OpenVAE output not found: {output_path}")
 
+    _validate_volume_grid(input_path, output_path)
+
     return output_dir
+
+
+# Names the R-Super and MedFormer releases use that the viewer files under another key.
+# celiac_trunk is the viewer's celiac artery (as LesionSegmenter maps it); adrenal_lesion is
+# the viewer's adrenal_gland_lesion. Anything else without a viewer slot (the eight liver
+# segments, hepatic_vessel) is left as background rather than painted over the whole liver,
+# as the other models do.
+_RSUPER_NAME_ALIASES = {"celiac_trunk": "celiac_artery", "adrenal_lesion": "adrenal_gland_lesion"}
+_RSUPER_SUBREGIONS = frozenset({"pancreas_body", "pancreas_head", "pancreas_tail", "pancreatic_duct"})
+
+
+def _rsuper_paint_rank(viewer_key: str) -> int:
+    """Organs first, then their sub-regions, then lesions: a lesion lies inside its organ, so
+    painting it last keeps it visible whatever order the mask files are listed in."""
+    if viewer_key.endswith("_lesion"):
+        return 2
+    return 1 if viewer_key in _RSUPER_SUBREGIONS else 0
 
 
 def _combine_medformer_masks(raw_save_path: str, bdmap_id: str, output_path: str):
@@ -1036,19 +1395,26 @@ def _combine_medformer_masks(raw_save_path: str, bdmap_id: str, output_path: str
     if not pred_dirs:
         raise RuntimeError(f"No predictions directory found under {raw_save_path}")
 
-    pred_dir = pred_dirs[0]
-    mask_files = glob.glob(os.path.join(pred_dir, "*.nii.gz"))
+    pred_dir = sorted(pred_dirs)[0]
+    mask_files = sorted(glob.glob(os.path.join(pred_dir, "*.nii.gz")))
     if not mask_files:
         raise RuntimeError(f"No mask files found in {pred_dir}")
 
-    ref_img = nib.load(mask_files[0])
-    combined = np.zeros(ref_img.shape, dtype=np.uint8)
-
+    painted = []
     for mask_file in mask_files:
         organ_name = os.path.basename(mask_file).replace(".nii.gz", "")
-        label_int = _VIEWER_LABELS.get(organ_name)
+        viewer_key = _RSUPER_NAME_ALIASES.get(organ_name, organ_name)
+        label_int = _VIEWER_LABELS.get(viewer_key)
         if label_int is None:
             continue
+        painted.append((_rsuper_paint_rank(viewer_key), viewer_key, mask_file, label_int))
+    if not painted:
+        raise RuntimeError(f"No mask in {pred_dir} has a viewer label")
+    painted.sort(key=lambda item: (item[0], item[1]))
+
+    ref_img = nib.load(painted[0][2])
+    combined = np.zeros(ref_img.shape, dtype=np.uint8)
+    for _rank, _key, mask_file, label_int in painted:
         mask_data = np.asarray(nib.load(mask_file).dataobj)
         combined[mask_data > 0] = label_int
 
@@ -1107,6 +1473,7 @@ def _run_medformer_inference(input_path: str, session_dir: str) -> str:
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT
         )
     except subprocess.CalledProcessError as e:
+        _log_failed_output(e)
         raise RuntimeError(
             f"MedFormer inference failed\nCommand: {full_cmd}\nExit code: {e.returncode}"
         ) from e
@@ -1120,23 +1487,54 @@ def _run_medformer_inference(input_path: str, session_dir: str) -> str:
     return output_dir
 
 
-def _run_rsuper_inference(input_path: str, session_dir: str) -> str:
+# R-Super releases (MedFormer + report supervision), all run by predict_abdomenatlas.py.
+# model id -> output folder, the env vars that override the checkpoint and class list, their
+# defaults (where deploy/R_SUPER_MODELS.md downloads them), and whether lesions are masked by
+# the model's own organ masks (what each release's model card recommends).
+_RSUPER_HOME = "/home/visitor/rsuper"
+RSUPER_VARIANTS = {
+    # PanTS + Merlin pancreas release: the original "R-Super" id keeps its env var names.
+    "R-Super": dict(
+        folder="rsuper",
+        checkpoint_env="RSUPER_CHECKPOINT_PATH",
+        checkpoint=f"{_RSUPER_HOME}/R-SuperPanTSMerlin/merlin_pancreas_pants_release/fold_0_latest.pth",
+        class_list_env="MEDFORMER_CLASS_LIST",
+        class_list=f"{_RSUPER_HOME}/MedFormerPanTS/labels_pants.yaml",
+        organ_mask_on_lesion=True,
+    ),
+    # huggingface.co/AbdomenAtlas/R-SuperPancreasKidney: pancreatic, kidney and liver lesions.
+    "R-Super-Pancreas-Kidney": dict(
+        folder="rsuper_pancreas_kidney",
+        checkpoint_env="RSUPER_PANKID_CHECKPOINT_PATH",
+        checkpoint=f"{_RSUPER_HOME}/R-SuperPancreasKidney/R_Super_Kidney_Pancreas_UCSF_Atlas3/fold_0_latest.pth",
+        class_list_env="RSUPER_PANKID_CLASS_LIST",
+        class_list=f"{_RSUPER_HOME}/R-SuperPancreasKidney/labels_rsuper_mask.yaml",
+        organ_mask_on_lesion=True,
+    ),
+    # huggingface.co/AbdomenAtlas/Merlin-Cancer-Super: tumors in nine other organs.
+    "R-Super-Merlin": dict(
+        folder="rsuper_merlin",
+        checkpoint_env="RSUPER_MERLIN_CHECKPOINT_PATH",
+        checkpoint=f"{_RSUPER_HOME}/Merlin-Cancer-Super/checkpoint/fold_0_latest.pth",
+        class_list_env="RSUPER_MERLIN_CLASS_LIST",
+        class_list=f"{_RSUPER_HOME}/Merlin-Cancer-Super/checkpoint/label_names.yaml",
+        organ_mask_on_lesion=False,
+    ),
+}
+
+
+def _run_rsuper_inference(input_path: str, session_dir: str, model: str = "R-Super") -> str:
     """
-    Run R-Super (MedFormer + report supervision) segmentation.
-    Same pipeline as MedFormer, different checkpoint trained on Merlin + PanTS reports.
+    Run an R-Super release (MedFormer + report supervision) segmentation. ``model`` picks the
+    release from RSUPER_VARIANTS; the default is the original PanTS + Merlin pancreas one.
     """
-    output_dir = os.path.join(session_dir, "rsuper")
+    variant = RSUPER_VARIANTS[model]
+    output_dir = os.path.join(session_dir, variant["folder"])
     os.makedirs(output_dir, exist_ok=True)
 
-    rsuper_src = os.getenv("RSUPER_SRC_PATH", "/home/visitor/rsuper/rsuper_train")
-    checkpoint = os.getenv(
-        "RSUPER_CHECKPOINT_PATH",
-        "/home/visitor/rsuper/R-SuperPanTSMerlin/merlin_pancreas_pants_release/fold_0_latest.pth",
-    )
-    class_list = os.getenv(
-        "MEDFORMER_CLASS_LIST",
-        "/home/visitor/rsuper/MedFormerPanTS/labels_pants.yaml",
-    )
+    rsuper_src = os.getenv("RSUPER_SRC_PATH", f"{_RSUPER_HOME}/rsuper_train")
+    checkpoint = os.getenv(variant["checkpoint_env"], variant["checkpoint"])
+    class_list = os.getenv(variant["class_list_env"], variant["class_list"])
     conda_env = os.getenv("CONDA_ENV_MEDFORMER", "rsuper")
     conda_exe = _resolve_conda_exe()
     selected_gpu = get_least_used_gpu()
@@ -1160,25 +1558,25 @@ def _run_rsuper_inference(input_path: str, session_dir: str) -> str:
         f"--img_path {shlex.quote(staging_dir)} "
         f"--class_list {shlex.quote(class_list)} "
         f"--save_path {shlex.quote(raw_save_path)} "
-        f"--gpu {shlex.quote(selected_gpu)} "
-        f"--organ_mask_on_lesion"
+        f"--gpu {shlex.quote(selected_gpu)}"
+        + (" --organ_mask_on_lesion" if variant["organ_mask_on_lesion"] else "")
     )
-    print(f"[INFO] Running R-Super inference\n{full_cmd}")
+    print(f"[INFO] Running {model} inference\n{full_cmd}")
     try:
-        _tracked_run(
+        _run_model_command(
             full_cmd, shell=True, executable="/bin/bash", check=True, cwd=rsuper_src,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT
         )
     except subprocess.CalledProcessError as e:
         raise RuntimeError(
-            f"R-Super inference failed\nCommand: {full_cmd}\nExit code: {e.returncode}"
+            f"{model} inference failed\nCommand: {full_cmd}\nExit code: {e.returncode}"
         ) from e
 
     combined_label_path = os.path.join(output_dir, "combined_labels.nii.gz")
     _combine_medformer_masks(raw_save_path, bdmap_id, combined_label_path)
 
     if not os.path.exists(combined_label_path):
-        raise RuntimeError(f"R-Super combined_labels not created at {combined_label_path}")
+        raise RuntimeError(f"{model} combined_labels not created at {combined_label_path}")
 
     return output_dir
 
@@ -1224,14 +1622,28 @@ def _run_atlasnet_inference(input_path: str, session_dir: str, conda_path: str, 
 
     print(f"[INFO] Running Atlas-Net command for case {case_id}")
     print(full_cmd)
+    case_pred = os.path.join(save_dir, f"{case_id}.nii.gz")
+    started = time.monotonic()
     try:
-        _tracked_run(full_cmd, shell=True, executable="/bin/bash", check=True)
+        _run_model_command(full_cmd, shell=True, executable="/bin/bash", check=True)
     except subprocess.CalledProcessError as e:
         raise RuntimeError(
             f"Atlas-Net inference command failed\nCommand: {full_cmd}\nExit code: {e.returncode}"
         ) from e
 
-    case_pred = os.path.join(save_dir, f"{case_id}.nii.gz")
+    if (not os.path.exists(case_pred) and time.monotonic() - started <= QUICK_FAILURE_SECONDS
+            and not _current_session_cancelled()):
+        # Exit code 0 but nothing written, within seconds: the same kind of start-up failure, seen twice on the
+        # live site. Run it once more before giving up.
+        print("[ERROR] Atlas-Net finished without writing its output; running it once more", flush=True)
+        time.sleep(QUICK_FAILURE_RETRY_DELAY)
+        try:
+            _tracked_run(full_cmd, shell=True, executable="/bin/bash", check=True)
+        except subprocess.CalledProcessError as e:
+            _log_failed_output(e)
+            raise RuntimeError(
+                f"Atlas-Net inference command failed\nCommand: {full_cmd}\nExit code: {e.returncode}"
+            ) from e
     if not os.path.exists(case_pred):
         raise RuntimeError(f"Expected Atlas-Net output not found: {case_pred}")
 
@@ -1312,6 +1724,7 @@ def _run_lesionsegmenter_inference(input_path: str, session_dir: str, conda_path
     try:
         _tracked_run(full_cmd, shell=True, executable="/bin/bash", check=True)
     except subprocess.CalledProcessError as e:
+        _log_failed_output(e)
         raise RuntimeError(
             f"LesionSegmenter inference command failed\nCommand: {full_cmd}\nExit code: {e.returncode}"
         ) from e
@@ -1414,6 +1827,7 @@ def _run_epai_remote_inference(
         f"-f all "
         f"--input_csv {shlex.quote(remote_input_csv)} "
         f"--output_csv {shlex.quote(remote_output_csv)} "
+        f"--save_probabilities "
         f"--continue_prediction "
         f"-npp {shlex.quote(os.getenv('EPAI_NPP', '3'))} "
         f"-nps {shlex.quote(os.getenv('EPAI_NPS', '3'))} "
@@ -1478,8 +1892,12 @@ def _run_shapekit_inference(input_dir: str, session_dir: str) -> str:
 
     shapekit_src = os.getenv("SHAPEKIT_SRC_PATH", "/home/visitor/ShapeKit")
     conda_env    = os.getenv("CONDA_ENV_SHAPEKIT", "shapekit")
-    conda_exe    = _resolve_conda_exe()
-    cpu_count    = os.getenv("SHAPEKIT_CPU_NUM", "16")
+    try:
+        cpu_count = int(os.getenv("SHAPEKIT_CPU_NUM", "16"))
+    except ValueError as exc:
+        raise RuntimeError("SHAPEKIT_CPU_NUM must be a positive integer") from exc
+    if cpu_count < 1:
+        raise RuntimeError("SHAPEKIT_CPU_NUM must be a positive integer")
 
     if not os.path.isdir(shapekit_src):
         raise RuntimeError(
@@ -1515,9 +1933,15 @@ def _run_shapekit_inference(input_dir: str, session_dir: str) -> str:
     os.makedirs(seg_dir, exist_ok=True)
 
     combined_img  = nib.load(combined_path)
-    combined_data = np.asarray(combined_img.dataobj, dtype=np.int16)
+    combined_values = np.asarray(combined_img.dataobj)
+    if (len(combined_img.shape) != 3 or not np.isfinite(combined_values).all()
+            or np.any(combined_values < 0) or np.any(combined_values > 32767)
+            or not np.equal(combined_values, np.floor(combined_values)).all()):
+        raise RuntimeError("ShapeKit requires a finite 3-D integer segmentation")
+    combined_data = combined_values.astype(np.int16)
     affine, header = combined_img.affine, combined_img.header
 
+    submitted_organs = set()
     for label_val, organ_name in _label_to_name.items():
         if organ_name not in _SHAPEKIT_ORGANS:
             continue
@@ -1528,6 +1952,9 @@ def _run_shapekit_inference(input_dir: str, session_dir: str) -> str:
             nib.Nifti1Image(mask, affine, header),
             os.path.join(seg_dir, f"{organ_name}.nii.gz"),
         )
+        submitted_organs.add(organ_name)
+    if not submitted_organs:
+        raise RuntimeError("This segmentation contains no organs supported by ShapeKit")
     print(f"[INFO] Split {len(os.listdir(seg_dir))} organ files into {seg_dir}")
 
     # --- Step 2: run ShapeKit ---
@@ -1547,6 +1974,7 @@ def _run_shapekit_inference(input_dir: str, session_dir: str) -> str:
     try:
         _tracked_run(full_cmd, shell=True, executable="/bin/bash", check=True, cwd=shapekit_src)
     except subprocess.CalledProcessError as e:
+        _log_failed_output(e)
         raise RuntimeError(
             f"ShapeKit post-processing failed\nCommand: {full_cmd}\nExit code: {e.returncode}"
         ) from e
@@ -1559,17 +1987,22 @@ def _run_shapekit_inference(input_dir: str, session_dir: str) -> str:
     # Start from the original combined labels (preserves labels ShapeKit doesn't touch)
     result_data = combined_data.copy()
 
-    for organ_file in os.listdir(refined_seg_dir):
-        if not organ_file.endswith(".nii.gz"):
-            continue
-        organ_name   = organ_file[: -len(".nii.gz")]
-        viewer_label = _VIEWER_LABELS.get(organ_name)
-        if viewer_label is None:
-            continue
-        organ_data = np.asarray(nib.load(os.path.join(refined_seg_dir, organ_file)).dataobj)
-        # Clear old pixels for this organ, write refined mask
+    # The input's other labels always win over expansion, including lesions and
+    # unsupported structures. Deterministic label order resolves expansion into
+    # shared background; directory listing order must not change the result.
+    for organ_name in sorted(submitted_organs, key=_VIEWER_LABELS.__getitem__):
+        viewer_label = _VIEWER_LABELS[organ_name]
+        organ_path = os.path.join(refined_seg_dir, f"{organ_name}.nii.gz")
+        if not os.path.isfile(organ_path):
+            raise RuntimeError(f"ShapeKit did not return the submitted {organ_name} mask")
+        organ_image = _validate_volume_grid(combined_path, organ_path)
+        organ_data = np.asarray(organ_image.dataobj)
+        if not np.isin(organ_data, (0, 1)).all():
+            raise RuntimeError(f"ShapeKit returned a non-binary {organ_name} mask")
+        allowed = ((combined_data == 0) | (combined_data == viewer_label))
+        allowed &= (result_data == 0) | (result_data == viewer_label)
         result_data[result_data == viewer_label] = 0
-        result_data[organ_data > 0] = viewer_label
+        result_data[(organ_data > 0) & allowed] = viewer_label
 
     nib.save(
         nib.Nifti1Image(result_data, affine, header),

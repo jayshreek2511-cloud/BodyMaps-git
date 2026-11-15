@@ -9,6 +9,31 @@ import React, {
 
 // LesionSegmenter's four lesions, offered as a macOS-style submenu off the model
 // item.
+const activateOption = (event: React.KeyboardEvent<HTMLElement>) => {
+  if (event.target === event.currentTarget && (event.key === "Enter" || event.key === " ")) {
+    event.preventDefault();
+    event.currentTarget.click();
+  }
+};
+
+// The LesionSegmenter row only opens its lesion submenu, so from the keyboard Enter,
+// Space or ArrowRight moves into that submenu, on the checked lesion or the first one.
+const focusLesionChoice = (event: React.KeyboardEvent<HTMLElement>) => {
+  if (event.target !== event.currentTarget || !["Enter", " ", "ArrowRight"].includes(event.key)) return;
+  const items = event.currentTarget.querySelectorAll<HTMLElement>('[role="menuitemradio"]');
+  const choice = Array.from(items).find((item) => item.getAttribute("aria-checked") === "true") ?? items[0];
+  if (!choice) return;
+  event.preventDefault();
+  choice.focus();
+};
+
+// True when keyboard focus fell to the page (or onto a control that left it or was
+// disabled), so moving it somewhere useful takes nothing away from anyone.
+const keyboardFocusLost = () => {
+  const active = document.activeElement as HTMLElement | null;
+  return !active || active === document.body || !active.isConnected || active.matches(":disabled");
+};
+
 const LESION_OPTIONS: {
   id: "pancreatic" | "liver" | "kidney" | "colon";
   label: string;
@@ -42,20 +67,20 @@ const MODEL_OPTIONS: {
   {
     id: "None",
     label: "None",
-    desc: "View only — files never leave your browser",
+    desc: "View a scan without a model",
     quickFacts: [
-      { value: "Browser-only", label: "Where it runs" },
+      { value: "In your browser", label: "Where it runs" },
       { value: "None", label: "Inference" },
     ],
     details: [
-      "Nothing is uploaded - the scan opens straight in the local viewer from your browser's memory.",
+      "Local scans stay in your browser. Sample scans open in the dataset viewer.",
       "No inference runs, so there's nothing to download or share afterward.",
     ],
   },
   {
     id: "ePAI",
     label: "ePAI",
-    desc: "Full abdominal organ segmentation, with detailed pancreas and tumor analysis",
+    desc: "Full organ segmentation with pancreas tumor detail",
     quickFacts: [
       { value: "25", label: "Structures segmented" },
       { value: "3", label: "Pancreas tumor subtypes" },
@@ -65,20 +90,20 @@ const MODEL_OPTIONS: {
       "25 structures in one pass",
       "Major organs, vasculature, pancreas region",
       "Pancreas gland, duct, and 3 tumor subtypes (PDAC, cyst, PNET)",
-      "Built for abdominal CT, not whole-body scans",
+      "Built for abdominal CT, not scans of the entire body",
     ],
   },
   {
     id: "Atlas-Net",
     label: "Atlas-Net",
-    desc: "For anatomically consistent results, with the same organ and tumor coverage as ePAI",
+    desc: "Consistent organs and tumors, like ePAI",
     quickFacts: [
       { value: "25", label: "Structures segmented" },
       { value: "3", label: "Pancreas tumor subtypes" },
       { value: "Plausibility", label: "Optimized for" },
     ],
     details: [
-      "25 structures in one pass, same nnU-Net-based coverage as ePAI",
+      "25 structures in one pass, with the same coverage based on nnU-Net as ePAI",
       "Major organs, vasculature, pancreas region",
       "Pancreas gland, duct, and 3 tumor subtypes (PDAC, cyst, PNET)",
       "Matches segmentations to a known anatomical atlas",
@@ -87,7 +112,7 @@ const MODEL_OPTIONS: {
   {
     id: "LesionSegmenter",
     label: "LesionSegmenter",
-    desc: "For fast pancreatic lesion detection",
+    desc: "Fast pancreatic lesion detection",
     quickFacts: [
       { value: "4", label: "Organs covered" },
       { value: "Pancreatic", label: "Validated lesion type" },
@@ -100,8 +125,56 @@ const MODEL_OPTIONS: {
       "Optimized for speed over broader organ coverage",
     ],
   },
+  {
+    id: "SuPreM",
+    label: "SuPreM",
+    desc: "Organs only, no tumors",
+    quickFacts: [
+      { value: "20", label: "Structures segmented" },
+      { value: "Organs", label: "Output" },
+      { value: "Free", label: "Plan" },
+    ],
+    details: [
+      "20 structures in one pass: liver, spleen, kidneys, pancreas, stomach, gallbladder, adrenal glands, duodenum, colon, bladder and prostate",
+      "Also the aorta, inferior vena cava, celiac artery, lungs and femurs",
+      "Organs only: no tumor or lesion classes",
+      "Included in every plan, including Free",
+    ],
+  },
+  {
+    id: "R-Super-Pancreas-Kidney",
+    label: "R-Super (Pancreas & Kidney)",
+    desc: "Pancreas, kidney and liver tumors",
+    quickFacts: [
+      { value: "3", label: "Tumor types" },
+      { value: "Reports", label: "Trained with" },
+      { value: "Verified", label: "Account needed" },
+    ],
+    details: [
+      "Pancreatic, kidney and liver lesions in one pass, with the organs around them",
+      "MedFormer trained with report supervision (R-Super) on 16K CT scans",
+      "Lesions are kept inside the organ the model found them in",
+      "Research use only (non-commercial license)",
+    ],
+  },
+  {
+    id: "R-Super-Merlin",
+    label: "R-Super (Merlin)",
+    desc: "Tumors in nine other organs",
+    quickFacts: [
+      { value: "9", label: "Organs with tumors" },
+      { value: "Reports", label: "Trained with" },
+      { value: "Verified", label: "Account needed" },
+    ],
+    details: [
+      "Tumor detection and segmentation in 9 organs that the other models do not cover",
+      "Also segments 26 organs, shown as the context for each tumor",
+      "Trained with radiology reports and tumor masks from Merlin Plus",
+      "Research use only (non-commercial, no-derivatives license)",
+    ],
+  },
 ];
-import { useNavigate } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
 import "./UploadPage.css";
 
 // Lazy so NiiVue / Cornerstone aren't pulled into the upload bundle until a file
@@ -109,35 +182,47 @@ import "./UploadPage.css";
 const CtPreview = lazy(() => import("../components/CtPreview/CtPreview"));
 const DicomPreview = lazy(() => import("../components/CtPreview/DicomPreview"));
 import { API_BASE } from "../helpers/constants";
+import { itemToId } from "../helpers/search";
+import { stageSample, releaseStagedSample, previewStagedSample, type StagedSample } from "../helpers/stagedSample";
 import {
   addRecentUpload,
+  batchAnnouncement,
   friendlyScanName,
   markRecentUploadViewed,
   renameRecentUpload,
-  formatRelativeTime,
   groupUploads,
   isGroupInFlight,
   loadRecentUploads,
-  recentStatusColor,
+  readJobUpdatedAt,
+  RECENT_UPLOADS_CHANGED,
+  RECENT_UPLOADS_MIGRATED,
+  getRecentUploadsAccount,
   removeRecentUpload,
   splitByAge,
   updateRecentUploadStatus,
+  updateRecentUploadStages,
   type RecentUpload,
+  type RecentUploadsMigratedDetail,
+  type UploadGroup,
 } from "../helpers/recentUploads";
-import Header from "../components/Header";
+import { NO_SERVER_MESSAGE, RunRejectedError, runRejectionMessage, runRejectionReason } from "../helpers/runRejection";
+import WorkspaceIntro from "./LandingPage";
+import "./Workspace.css";
 import ProcessingSummaryBar from "../components/ProcessingSummaryBar";
+import WorkspaceRunCard from "../components/WorkspaceRunCard";
+import PipelineStepSelector from "../components/PipelineStepSelector";
 import BatchDetailsModal from "../components/BatchDetailsModal";
 import { track } from "../helpers/analytics";
 import UpgradeDialog, { type UpgradeBlock } from "../components/UpgradeDialog";
 import { useAuth } from "../contexts/authContext";
 import {
-  canPostprocess,
   gatingPlan,
   isModelLocked,
   maxConcurrentScans,
+  canPostprocess,
   type PlanId,
 } from "../helpers/accountProfile";
-import { looksLikeDicom, setLocalDicomFiles } from "../helpers/dicomLocal";
+import { countDicomSlices, looksLikeDicom, setLocalDicomFiles } from "../helpers/dicomLocal";
 import { setLocalNiftiFile } from "../helpers/localNifti";
 import {
   chunkSizeOf,
@@ -149,8 +234,42 @@ import {
   type PendingUpload,
 } from "../helpers/pendingUploads";
 import { postWithRetry, resolveResumeStart } from "../helpers/chunkUpload";
-import SiteFooter from "../components/SiteFooter";
+import { assertUploadAccount, createAccountUploadController, isUploadAccountCurrent } from "../helpers/uploadAccount";
+// Upload state that belongs to the tab rather than to one mount of this page
+// (see helpers/uploadTabState): a page opened again while an earlier one is still
+// sending sees the same uploads, and its Cancel reaches them.
+import {
+  announceCancel,
+  cancelSessionUpload,
+  holdSession,
+  holdsTabLock,
+  onCancelFromOtherTab,
+  queuedUploads,
+  runCancelled,
+  sessionFreeAcrossTabs,
+  sessionReleased,
+  // Monotonic count of bytes actually put on the wire; the "safe to close"
+  // ticker diffs it to measure throughput.
+  uploadBytesSent as bytesSentRef,
+  uploadControllers,
+  uploadRemaining,
+  // Whether the current foreground upload got stored in IndexedDB (resumable).
+  // If IDB was unavailable we fall back to warning before an unload instead.
+  uploadResumable as uploadResumableRef,
+  waitForSessionLock,
+} from "../helpers/uploadTabState";
+import { forgetQueuedDiscard, queuedDiscards, queueDiscardAfterSignIn } from "../helpers/discardAfterSignIn";
+import { requestReconstructionInference } from "../helpers/reconstructionInference";
+import { requestInferenceAdmission } from "../helpers/inferenceAdmission";
+import { createBatchArchive, startBlobDownload } from "../helpers/batchDownload";
+import { msUntil } from "../helpers/resetTime";
+import { appendPipelineFields, EMPTY_PIPELINE, pipelineAcknowledged, readPipelineOptions, readPipelineStages, type InferenceSelection, type PipelineSelection, type PipelineOptions, type PipelinePreviewSelection } from "../helpers/inferencePipeline";
 
+
+// A reply that isn't JSON came from something in front of the app (a proxy's
+// HTML error page while the server restarts, say). The raw detail (content
+// type, HTTP status, the start of the body) goes to the console for
+// debugging; the page only ever shows the plain sentence.
 const parseApiResponse = async (res: Response): Promise<any> => {
   const contentType = res.headers.get("content-type") || "";
   if (contentType.includes("application/json")) {
@@ -158,10 +277,103 @@ const parseApiResponse = async (res: Response): Promise<any> => {
   }
   const text = await res.text();
   const shortBody = text.slice(0, 200).replace(/\s+/g, " ").trim();
-  throw new Error(
+  console.error(
     `Expected JSON but got ${contentType || "unknown content-type"} (HTTP ${res.status}). Body: ${shortBody}`,
   );
+  throw new Error(
+    [502, 503, 504].includes(res.status)
+      ? "The server is busy or restarting."
+      : "The server sent a reply this page couldn't read.",
+  );
 };
+
+// A 409 from the server: the upload it holds no longer matches what this page
+// is sending (a leftover session it can no longer vouch for, or a chunk count
+// that changed mid-upload). Its wording is written for API clients, so
+// uploadFailureReason phrases it for people.
+class UploadConflictError extends Error {}
+
+// The error a non-OK upload reply becomes: the server's own message, typed
+// when it is a 409.
+const uploadReplyError = (res: Response, data: { error?: string }, fallback: string): Error =>
+  res.status === 409
+    ? new UploadConflictError(data.error || fallback)
+    : new Error(data.error || fallback);
+
+// The upload endpoints take at most this many chunks per file (the server
+// refuses more). With CHUNK_SIZE it caps a NIfTI at about 4.8 GiB.
+const MAX_UPLOAD_CHUNKS = 10_000;
+
+// A NIfTI the server can never take: nothing to send, or more chunks than it
+// allows. Checked when the file is picked, so the person hears about the file
+// at once instead of after an upload that no retry can fix.
+const unusableNiftiReason = (file: File, chunkSize: number): string | null => {
+  if (file.size === 0)
+    return `${file.name} is empty (0 bytes). Download or export it again and select it once more.`;
+  if (file.size > MAX_UPLOAD_CHUNKS * chunkSize)
+    return `${file.name} is too large to upload. The limit is about 4.8 GiB.`;
+  return null;
+};
+
+// The server's replies to a file it can never take (see MAX_UPLOAD_CHUNKS),
+// which only reach the page when a file got past the pick-time check. The
+// DICOM slice route's own bounds reply is about a slice index, not the file.
+const UNUSABLE_FILE_MESSAGE =
+  "The server can't take this file because it is empty or too large (the limit is about 4.8 GiB). Check the file and select it again.";
+const isUnusableFileReply = (err: unknown): boolean =>
+  err instanceof Error && /^invalid total_chunks\b|^chunk index is outside upload bounds/i.test(err.message.trim());
+
+// What the status line says went wrong with an upload: one or more whole
+// sentences, so callers can add what to do next without nesting punctuation.
+// fetch rejects with a TypeError when the request never got an answer.
+const uploadFailureReason = (err: unknown): string => {
+  if (err instanceof TypeError) return "The connection to the server was lost.";
+  const text = err instanceof Error ? err.message.trim() : "";
+  if (!text) return "The server didn't say why.";
+  // A 409 words its own fix ("restart the upload"), which would sit beside ours.
+  if (/^Upload ownership is unknown/i.test(text)) return "The server no longer has this upload.";
+  if (err instanceof UploadConflictError || /total_chunks changed/i.test(text))
+    return "The upload was interrupted and needs to start over.";
+  // The server refuses a file with no bytes (no chunks to send) or more than
+  // MAX_UPLOAD_CHUNKS chunks. Both are about the file, not the connection.
+  if (isUnusableFileReply(err)) return UNUSABLE_FILE_MESSAGE;
+  // A parameter name (snake_case) means the server answered in API terms; the
+  // raw text goes to the console, not the page.
+  if (/\b[a-z0-9]+(?:_[a-z0-9]+)+\b/i.test(text)) {
+    console.error("Upload failure reason withheld from the page:", text);
+    return "The server couldn't finish the upload.";
+  }
+  return /[.!?]$/.test(text) ? text : `${text}.`;
+};
+
+// What the status line says when a run fails to start on the server. The
+// server's text is written for operators (session ids, process exit statuses,
+// internal state), so it goes to the console and the page gets a sentence.
+const serverFailureReason = (err: unknown, fallback: string): string => {
+  if (err instanceof TypeError) return "The connection to the server was lost.";
+  console.error("Server failure reason withheld from the page:", err);
+  return fallback;
+};
+
+// A 401 on an upload request: the sign-in lapsed (or was ended in another tab)
+// while this page still believed it was signed in. It says so and opens the
+// sign-in popup instead of ending in a wordless Failed card.
+const UPLOAD_SESSION_EXPIRED_MESSAGE =
+  "Your session expired during the upload. Sign in and run the scan again.";
+class SignedOutError extends Error {}
+// The same 401 on a single result download, worded as a batch download's is.
+const SIGN_IN_TO_DOWNLOAD = "Please sign in again before downloading results.";
+
+// The server answering the run request with a refusal: its status picks the
+// sentence (a 400 is about the file, anything else about the server).
+
+// A 413 from the server. Picking the same file again or pressing Run again
+// sends the same bytes into the same limit, so this failure never says to retry.
+class TooLargeError extends Error {}
+
+// What View says when several scans are selected with no model.
+const VIEW_ONE_SCAN_MESSAGE =
+  "View opens one scan at a time. Remove the others, or choose a model to run them as a batch.";
 
 const formatBytes = (bytes: number): string => {
   if (bytes < 1024) return `${bytes} B`;
@@ -200,6 +412,13 @@ const ETA_PROFILES: Record<string, EtaProfile> = {
   // No measured anchor for these yet - same shape (fixed cost + linear-ish
   // scaling), scaled down from ePAI's rate as a placeholder, not a measurement.
   LesionSegmenter: { floorSeconds: 45, secondsPerMb: 0.35 },
+  // One run: a 9.7 MB abdominal CT took 213 s end to end on a GPU shared with another user.
+  // A placeholder until real history replaces it, like the profile above.
+  SuPreM: { floorSeconds: 90, secondsPerMb: 8 },
+  // No measurement yet for the R-Super releases (MedFormer, same class of network as ePAI); a
+  // placeholder in the same shape until real history replaces it.
+  "R-Super-Pancreas-Kidney": { floorSeconds: 90, secondsPerMb: 6 },
+  "R-Super-Merlin": { floorSeconds: 90, secondsPerMb: 6 },
 };
 const DEFAULT_ETA_PROFILE: EtaProfile = { floorSeconds: 60, secondsPerMb: 0.45 };
 
@@ -214,8 +433,7 @@ const estimateTypicalSeconds = (model: string, fileSizeBytes?: number): number =
 // in a real server-measured median (see fetchDurationEstimate) once one is
 // available, instead of the size-formula fallback above. Once elapsed passes
 // the estimate, there's nothing honest left to say about a remaining
-// duration - "Finishing up…" admits the estimate ran out instead of showing
-// a fake countdown stuck at "<1 min" or, worse, going negative.
+// duration. Admit an overrun rather than implying the model is nearly finished.
 const estimateRemaining = (
   model: string,
   startedAt: number,
@@ -223,17 +441,100 @@ const estimateRemaining = (
   typicalSecondsOverride?: number,
 ): string => {
   const typical = typicalSecondsOverride ?? estimateTypicalSeconds(model, fileSizeBytes);
+  if (!Number.isFinite(typical) || typical <= 0) return "";
   const elapsed = (Date.now() - startedAt) / 1000;
   const remaining = typical - elapsed;
-  if (remaining < 30) return "Finishing up…";
+  if (remaining <= 0) return "Taking longer than estimated";
   return `About ${formatEta(remaining)} left`;
 };
 
-// A selection is either a single NIfTI file or a picked DICOM folder (the series'
-// raw .dcm slices). Both are previewable individually and runnable through inference.
+// The ETA needs when a run started going and how big its file was. The status
+// reply carries the model step's start time, but not the file size, and runs
+// without step timing say nothing about their start. What the page saw is kept
+// per session here, so a reload, or a return to /upload minutes later, picks
+// the countdown up where it was instead of restarting it. Best-effort, like the
+// other localStorage readers: without it a resumed run shows no estimate.
+const SCAN_TIMING_KEY = "scanRunTiming";
+const SCAN_TIMING_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+type ScanTiming = { startedAt?: number; sizeBytes?: number; savedAt: number };
+const readScanTimings = (): Record<string, ScanTiming> => {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(SCAN_TIMING_KEY) || "{}");
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+};
+const loadScanTiming = (sid: string): ScanTiming | undefined => {
+  const t = readScanTimings()[sid];
+  return t && typeof t === "object" ? t : undefined;
+};
+const saveScanTiming = (sid: string, patch: Partial<ScanTiming>) => {
+  try {
+    const now = Date.now();
+    const all = readScanTimings();
+    for (const [key, t] of Object.entries(all)) {
+      if (!t || typeof t.savedAt !== "number" || now - t.savedAt > SCAN_TIMING_MAX_AGE_MS) delete all[key];
+    }
+    all[sid] = { ...all[sid], ...patch, savedAt: now };
+    localStorage.setItem(SCAN_TIMING_KEY, JSON.stringify(all));
+  } catch {
+    /* private mode or a full quota: the estimate just won't survive a reload */
+  }
+};
+const forgetScanTiming = (sid: string) => {
+  try {
+    const all = readScanTimings();
+    if (!(sid in all)) return;
+    delete all[sid];
+    localStorage.setItem(SCAN_TIMING_KEY, JSON.stringify(all));
+  } catch {
+    /* nothing stored, or storage unavailable */
+  }
+};
+
+// Samples are owned server references. Unlike local selections, their CT bytes
+// only cross the browser connection when the user explicitly opens a preview.
+const SAMPLE_TIMEOUT_MS = 30_000;
+
 type SelectedItem =
   | { id: string; kind: "nifti"; file: File }
+  | { id: string; kind: "sample"; sample: StagedSample }
   | { id: string; kind: "dicom"; files: File[]; label: string };
+
+const selectedItemName = (item: SelectedItem): string => item.kind === "dicom"
+  ? item.label : item.kind === "sample" ? item.sample.filename : item.file.name;
+
+function SelectedScanThumbnail({ sample }: { sample?: StagedSample }) {
+  const [unavailable, setUnavailable] = useState(false);
+  if (sample && !unavailable) return <img className="file-chip-thumbnail"
+    src={`${API_BASE}/api/get_image_preview/${encodeURIComponent(itemToId({ case_id: sample.caseId }))}`}
+    alt="" onError={() => setUnavailable(true)} />;
+  return <span className="file-chip-icon" aria-hidden="true">
+    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+      <polyline points="14 2 14 8 20 8" />
+    </svg>
+  </span>;
+}
+
+function SamplePreview({ sample }: { sample: StagedSample }) {
+  const [file, setFile] = useState<File | null>(null);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    const controller = createAccountUploadController(sample.ownerId);
+    setFile(null);
+    setError("");
+    void previewStagedSample(sample, controller.signal).then((loaded) => {
+      if (!controller.signal.aborted && isUploadAccountCurrent(sample.ownerId)) setFile(loaded);
+    }).catch((failure) => {
+      if (!controller.signal.aborted) setError(failure instanceof Error ? failure.message : "The preview could not be loaded.");
+    });
+    return () => controller.abort();
+  }, [sample]);
+  if (!file) return <div className="ct-preview ct-preview--msg" role="status">{error || "Loading sample preview…"}</div>;
+  return <CtPreview file={file} />;
+}
 
 // The File System Access API is available in desktop Chrome and Edge, but it
 // is not yet part of TypeScript's DOM declarations. Keep the small read-only
@@ -273,16 +574,40 @@ const readDirectoryFiles = async (
   return files;
 };
 
+// Files under dropped entries, folders walked to any depth. The entries come
+// from DataTransferItem.webkitGetAsEntry, which only works during the drop.
+const readDroppedEntries = async (entries: FileSystemEntry[]): Promise<File[]> => {
+  const files: File[] = [];
+  const visit = async (entry: FileSystemEntry): Promise<void> => {
+    if (entry.isFile) {
+      files.push(await new Promise<File>((resolve, reject) => (entry as FileSystemFileEntry).file(resolve, reject)));
+      return;
+    }
+    const reader = (entry as FileSystemDirectoryEntry).createReader();
+    // readEntries hands back a few hundred at a time and [] once it is done.
+    for (;;) {
+      const batch = await new Promise<FileSystemEntry[]>((resolve, reject) => reader.readEntries(resolve, reject));
+      if (batch.length === 0) return;
+      for (const child of batch) await visit(child);
+    }
+  };
+  for (const entry of entries) await visit(entry);
+  return files;
+};
+
 const UploadPage: React.FC = () => {
   const navigate = useNavigate();
-  // Running inference requires an account, so any upload action while signed
-  // out opens the auth popup instead of proceeding. It opens on sign-in: most
+  const location = useLocation();
+  // Running inference requires an account; selecting and viewing local files
+  // remains browser-only for guests. The prompt opens on sign-in: most
   // people hitting this already have an account, and the popup switches to
   // sign-up in one click for the ones who don't.
-  const { isAuthenticated, promptAuth, user, refreshUsage, redeemAdminCoupon } = useAuth();
+  const { isAuthenticated, loading: authLoading, promptAuth, user, usage, refreshUsage, redeemAdminCoupon } = useAuth();
   const ensureAccount = (): boolean => {
     if (isAuthenticated) return true;
-    promptAuth();
+    // While the first sign-in check is still answering, the account is not known
+    // yet: someone who is signed in must not be shown the sign-in popup for it.
+    if (!authLoading) promptAuth();
     return false;
   };
   // Everything the plan won't allow routes through one dialog; this is what's
@@ -305,11 +630,21 @@ const UploadPage: React.FC = () => {
     new Map(),
   );
   const pollGenerationRef = useRef<Map<string, symbol>>(new Map());
-  // Whether the current foreground upload got stored in IndexedDB (resumable).
-  // If IDB was unavailable we fall back to warning before an unload instead.
-  const uploadResumableRef = useRef<boolean>(false);
+  // Whether this page is the one showing. Leaving /upload stops its pollers, but
+  // an upload or run request it started carries on and can reach
+  // startInferencePolling afterwards; see there.
+  const mountedRef = useRef(false);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
   // AbortController per session so a mid-upload run can be cancelled cleanly.
-  const uploadAbortRef = useRef<Map<string, AbortController>>(new Map());
+  // Shared by every mount of the page in this tab, as are the bytes still to
+  // send below.
+  const uploadAbortRef = useRef<Map<string, AbortController>>(uploadControllers);
+  // Keep same-tab retries usable even if IndexedDB storage was denied. Durable
+  // pending records remain untouched and provide reload recovery when available.
+  const admissionRetriesRef = useRef(new Map<string, { model: string; uploadedName: string; selection?: InferenceSelection }>());
   // Which session currently drives the foreground upload progress bar.
   const foregroundUploadSidRef = useRef<string | null>(null);
   // The batch (if any) claiming the drop zone's status slot right now. Set the
@@ -329,20 +664,37 @@ const UploadPage: React.FC = () => {
   // Bytes still to send, per in-flight session. Summed for the "safe to close"
   // estimate and dropped when a run ends, so a cancelled or failed file can't
   // leave phantom bytes inflating the estimate for its siblings.
-  const uploadRemainingRef = useRef<Map<string, number>>(new Map());
-  // Monotonic count of bytes actually put on the wire; the ticker below diffs
-  // it to measure throughput.
-  const bytesSentRef = useRef(0);
+  const uploadRemainingRef = useRef<Map<string, number>>(uploadRemaining);
   // Background uploads started the moment a file is selected, keyed by the
   // selected item's id (not its session id, since Run hasn't created one of
   // those yet when this starts). Not IndexedDB-resumable: a reload drops
   // selectedItems entirely (it was never persisted), so there's nothing to
   // resume - the upload just restarts next time the file is picked.
   const itemUploadRef = useRef<
-    Map<string, { sid: string; uploadDone: Promise<string | null> }>
+    Map<string, { sid: string; uploadDone: Promise<string | null>; cancel: () => void; started: boolean; claimed: boolean; attempt?: Promise<string | null> }>
   >(new Map());
 
   const [selectedItems, setSelectedItems] = useState<SelectedItem[]>([]);
+  const [sampleLoading, setSampleLoading] = useState(false);
+  const sampleAbortRef = useRef<AbortController | null>(null);
+  const sampleTransportsRef = useRef(new Set<AbortController>());
+  const stagedSamplesRef = useRef(new Map<string, StagedSample>());
+  useEffect(() => {
+    setSampleLoading(false);
+    setSelectedItems((previous) => previous.filter((item) => item.kind !== "sample" || item.sample.ownerId === user?.id));
+    return () => {
+      const controller = sampleAbortRef.current;
+      // Release the old owner's slot immediately. Its late finally must not
+      // clear a sample request started by the next signed-in account.
+      sampleAbortRef.current = null;
+      controller?.abort();
+      for (const transport of sampleTransportsRef.current) transport.abort();
+      sampleTransportsRef.current.clear();
+      for (const sample of stagedSamplesRef.current.values()) void releaseStagedSample(sample.sessionId, sample.ownerId);
+      stagedSamplesRef.current.clear();
+    };
+  }, [user?.id]);
+  const [viewOnlyUploadNotice, setViewOnlyUploadNotice] = useState(false);
   // Per-item background-upload progress while a file still sits in the
   // dropzone (pre-Run) - drives the file chip's own uploading/done/failed
   // styling instead of the page-wide "Uploading…" status line, which used to
@@ -370,6 +722,25 @@ const UploadPage: React.FC = () => {
   // Which selected item's inline preview is open (null = none). One at a time.
   const [previewItemId, setPreviewItemId] = useState<string | null>(null);
   const [message, setMessage] = useState<string>("");
+  // Selection feedback belongs to the last picker/sample attempt. Clear it
+  // after a successful new selection without dismissing a server/run error.
+  const selectionMessageRef = useRef<string | null>(null);
+  const setSelectionMessage = (text: string) => {
+    selectionMessageRef.current = text;
+    setMessage(text);
+  };
+  const clearSelectionMessage = useCallback(() => {
+    const previous = selectionMessageRef.current;
+    selectionMessageRef.current = null;
+    if (previous !== null) setMessage((current) => current === previous ? "" : current);
+  }, []);
+  useEffect(() => { clearSelectionMessage(); }, [user?.id, clearSelectionMessage]);
+  // Bumped by each pick, so a slow slice count never notes an older folder.
+  const folderNoteSeq = useRef(0);
+  const [downloadBusy, setDownloadBusy] = useState(false);
+  const [downloadMessage, setDownloadMessage] = useState("");
+  const downloadAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => () => downloadAbortRef.current?.abort(), [user?.id]);
   const [sessionId, setSessionId] = useState<string>("");
   const [isUploading, setIsUploading] = useState<boolean>(false);
   const [inferenceCompleted, setInferenceCompleted] = useState<boolean>(false);
@@ -383,6 +754,8 @@ const UploadPage: React.FC = () => {
     | "OpenVAE"
     | "MedFormer"
     | "R-Super"
+    | "R-Super-Pancreas-Kidney"
+    | "R-Super-Merlin"
     | "Atlas-Net"
     | "LesionSegmenter"
     | ""
@@ -397,17 +770,54 @@ const UploadPage: React.FC = () => {
   const [couponValue, setCouponValue] = useState("");
   const [couponBusy, setCouponBusy] = useState(false);
   const [couponError, setCouponError] = useState<string | null>(null);
+  // The input is disabled while the server checks a code, so focus falls to the page;
+  // a granted code also removes the whole coupon block. When the check was started from
+  // the keyboard, focus goes back to the input after a refusal and to the open model
+  // menu after a grant. A check started with the mouse leaves focus alone.
+  const couponInputRef = useRef<HTMLInputElement>(null);
+  const couponByPointerRef = useRef(false);
+  const couponRefocusRef = useRef<"input" | "menu" | null>(null);
   // LesionSegmenter computes liver/pancreatic/kidney/colon lesions in one pass;
   // this selects which lesion to feature.
   const [lesionTarget, setLesionTarget] = useState<
     "pancreatic" | "liver" | "kidney" | "colon"
   >("pancreatic");
   const modelDropRef = useRef<HTMLDivElement>(null);
+  const [pipeline, setPipeline] = useState<PipelineSelection>(EMPTY_PIPELINE);
+  const [pipelineOptions, setPipelineOptions] = useState<PipelineOptions | null>(null);
+  // Explicit build-time UI previews, default off. Previewed stages are omitted
+  // from server requests in development and production alike.
+  const openVaeUiPreview = import.meta.env.VITE_OPENVAE_UI_PREVIEW === "true";
+  const shapeKitUiPreview = import.meta.env.VITE_SHAPEKIT_UI_PREVIEW === "true";
+  const preprocessingOption = openVaeUiPreview
+    ? { id: "OpenVAE", label: "OpenVAE", available: true, reason: null, supported_models: MODEL_OPTIONS.filter((option) => option.id !== "None").map((option) => option.id) }
+    : pipelineOptions?.preprocessing[0];
+  const postprocessingOption = shapeKitUiPreview
+    ? { id: "ShapeKit", label: "ShapeKit", available: true, reason: null, supported_models: MODEL_OPTIONS.filter((option) => option.id !== "None").map((option) => option.id) }
+    : pipelineOptions?.postprocessing[0];
+  useEffect(() => {
+    const controller = new AbortController();
+    setPipelineOptions(null);
+    if (user?.id) fetch(`${API_BASE}/api/pipeline/options`, { credentials: "include", signal: controller.signal })
+      .then(async (response) => response.ok ? readPipelineOptions(await response.json()) : null)
+      .then((options) => { if (!controller.signal.aborted) setPipelineOptions(options); })
+      .catch(() => {});
+    return () => controller.abort();
+  }, [user?.id, plan]);
+  useEffect(() => { setPipeline(EMPTY_PIPELINE); }, [user?.id]);
+  useEffect(() => {
+    setPipeline((current) => {
+      const preprocessing = selectedModel !== "None" && (openVaeUiPreview || pipelineOptions?.preprocessing.some((option) => option.id === current.preprocessing && option.available && option.supported_models.includes(selectedModel))) ? current.preprocessing : null;
+      const postprocessing = selectedModel !== "None" && (shapeKitUiPreview || pipelineOptions?.postprocessing.some((option) => option.id === current.postprocessing && option.available && option.supported_models.includes(selectedModel))) ? current.postprocessing : null;
+      return preprocessing === current.preprocessing && postprocessing === current.postprocessing ? current : { preprocessing, postprocessing };
+    });
+  }, [selectedModel, pipelineOptions, openVaeUiPreview, shapeKitUiPreview]);
 
   const submitAdminCoupon = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const coupon = couponValue.trim();
     if (!coupon || couponBusy) return;
+    const fromKeyboard = !couponByPointerRef.current;
     setCouponBusy(true);
     setCouponError(null);
     try {
@@ -415,18 +825,14 @@ const UploadPage: React.FC = () => {
       setCouponValue("");
       setCouponOpen(false);
       setMessage("Sponsored access enabled. All models are now available.");
+      if (fromKeyboard) couponRefocusRef.current = "menu";
     } catch (error) {
       setCouponError(error instanceof Error ? error.message : "That access coupon could not be redeemed.");
+      if (fromKeyboard) couponRefocusRef.current = "input";
     } finally {
       setCouponBusy(false);
     }
   };
-  const [preDropOpen, setPreDropOpen] = useState(false);
-  const preDropRef = useRef<HTMLDivElement>(null);
-  const [preValue, setPreValue] = useState("");
-  const [postDropOpen, setPostDropOpen] = useState(false);
-  const postDropRef = useRef<HTMLDivElement>(null);
-  const [postValue, setPostValue] = useState("");
   const [isDragOver, setIsDragOver] = useState(false);
   const [recentUploads, setRecentUploads] = useState<RecentUpload[]>(() =>
     loadRecentUploads(),
@@ -443,8 +849,48 @@ const UploadPage: React.FC = () => {
     if (renamingId) setRecentUploads(renameRecentUpload(renamingId, renameValue));
     setRenamingId(null);
   };
+  // Removing a file chip, removing a run or a batch, cancelling a whole batch and ending
+  // a rename take the focused control off the page and drop keyboard focus on <body>.
+  // These say where it goes instead: the run whose Rename button gets focus back, the
+  // chip whose Remove button is next ("" for the file picker), and "run" (the run
+  // selector, else the file picker) or "composer" (the file picker). Set only for presses
+  // from the keyboard, so focus after a mouse click is left as it was.
+  const renameRefocusRef = useRef<string | null>(null);
+  const chipRefocusRef = useRef<string | null>(null);
+  const runRefocusRef = useRef<"run" | "composer" | null>(null);
   // Which batch's "View details" popup is open (null = none).
   const [detailsBatchId, setDetailsBatchId] = useState<string | null>(null);
+  // The popup shows the last download line. A line left from a download that has
+  // ended (one started on the page, or in a popup since closed, or a failure that
+  // came in after it closed) belongs to that download, not to the batch opened
+  // next: it is dropped whenever a popup opens or closes with no download going.
+  useEffect(() => {
+    if (!downloadAbortRef.current) setDownloadMessage("");
+  }, [detailsBatchId]);
+  const [focusedRunId, setFocusedRunId] = useState<string | null>(null);
+  // New run hides the current thread only. Existing jobs keep polling and
+  // remain available from the sidebar and History.
+  const [freshWorkspace, setFreshWorkspace] = useState(() => Boolean(location.state?.newWorkspaceRun));
+  const [composerFocusRequest, setComposerFocusRequest] = useState(0);
+  const consumedWorkspaceRequest = useRef<string | null>(null);
+  const [modelInfoOpen, setModelInfoOpen] = useState(false);
+  const modelInfoButton = useRef<HTMLButtonElement>(null);
+  const modelInfoDialog = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!modelInfoOpen) return;
+    modelInfoDialog.current?.querySelector<HTMLButtonElement>("button")?.focus();
+    const keydown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") { event.preventDefault(); setModelInfoOpen(false); }
+      if (event.key === "Tab") {
+        const controls = Array.from(modelInfoDialog.current?.querySelectorAll<HTMLElement>("button, a[href], select, [tabindex='0']") ?? []);
+        const first = controls[0], last = controls[controls.length - 1];
+        if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus(); }
+        else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
+      }
+    };
+    document.addEventListener("keydown", keydown);
+    return () => { document.removeEventListener("keydown", keydown); modelInfoButton.current?.focus(); };
+  }, [modelInfoOpen]);
   // Sub-state of each Active card: "waiting" | "uploading" | "queued" | "running".
   const [sessionPhases, setSessionPhases] = useState<Record<string, string>>(
     {},
@@ -458,27 +904,56 @@ const UploadPage: React.FC = () => {
   );
   // When each session's phase first became "running" - the ETA estimate needs
   // this instead of u.timestamp (scan creation) because queue wait time isn't
-  // inference time and shouldn't count against the estimate. A plain ref, not
-  // state: it's read once a second by the ticking clock below rather than
-  // needing its own re-render.
+  // inference time and shouldn't count against the estimate. The poll
+  // callback checks this ref; render reads the etaInputs copy below.
   const runningStartedAtRef = useRef<Map<string, number>>(new Map());
   // File size per in-flight session, for the ETA formula's size scaling and
   // for asking the server for a real historical estimate (see
-  // fetchDurationEstimate) - a plain ref since it's write-once at run start
-  // and only ever read by the ETA display, no re-render needed on its own.
+  // fetchDurationEstimate). Write-once at run start; render reads the
+  // etaInputs copy below.
   const sessionFileSizeRef = useRef<Map<string, number>>(new Map());
-  // Re-renders ProcessingCard once a second while anything is running, purely
+  // What the ETA line renders from: a copy of the two refs above, taken when
+  // a session starts running, so render never reads a ref. Written once per
+  // run and dropped by clearEtaTracking, so it costs one render each way.
+  const [etaInputs, setEtaInputs] = useState<
+    Record<string, { startedAt: number; sizeBytes?: number }>
+  >({});
+  // Re-renders ProcessingCard once a second while a scan is running, purely
   // so the "About N min left" text advances - nothing else here depends on it.
-  // Gated on there actually being a running scan: an unconditional 1s re-render
-  // of the whole page while idle is wasted work, and it kept the dropzone in a
-  // constant reflow (see the transition note in UploadPage.css).
+  // Gated on a scan actually being in the "running" phase (the only one that
+  // shows an estimate): an unconditional 1s re-render of the whole page while
+  // idle is wasted work, and it kept the dropzone in a constant reflow (see
+  // the transition note in UploadPage.css). A leftover "Processing" entry
+  // this tab isn't driving (signed out, or queued) doesn't count, and nor does
+  // a phase left behind by a card that is gone (the account signed out).
   const [, setEtaTick] = useState(0);
-  const anyRunning = recentUploads.some((u) => u.status === "Processing");
+  const anyRunning = recentUploads.some((u) => u.status === "Processing" && sessionPhases[u.sessionId] === "running");
   useEffect(() => {
     if (!anyRunning) return;
     const timer = setInterval(() => setEtaTick((t) => t + 1), 1000);
     return () => clearInterval(timer);
   }, [anyRunning]);
+
+  // The "Just now" / "3 mins ago" on a run card (and in the batch details
+  // dialog) is worked out at render time, and with nothing running nothing
+  // renders, so it would stay as it was however long the tab sits open. A
+  // slow tick, plus one when the tab comes back to the front (timers are
+  // throttled while it is hidden), keeps it in step with the History list.
+  const [, setMinuteTick] = useState(0);
+  const hasRecentRuns = recentUploads.length > 0;
+  useEffect(() => {
+    if (!hasRecentRuns) return;
+    const bump = () => setMinuteTick((t) => t + 1);
+    const timer = setInterval(bump, 60_000);
+    const onVisible = () => {
+      if (document.visibilityState === "visible") bump();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [hasRecentRuns]);
 
   // Picks the model picker's real default once the account's plan is known:
   // ePAI for a plan that actually includes it, LesionSegmenter (the one real
@@ -503,13 +978,105 @@ const UploadPage: React.FC = () => {
     eta: number | null;
   }>({ active: false, eta: null });
 
-  // Queue a file's upload behind whatever is already uploading.
-  const enqueueUpload = (task: () => Promise<void>): void => {
-    uploadChainRef.current = uploadChainRef.current
+  // Queue a file's upload behind whatever is already uploading. Resolves once the
+  // task has run or been skipped. A task queued with its session id that is
+  // skipped also drops the bytes it registered, which nothing else would, since
+  // they outlive this page. Such a task can also be cancelled while it waits
+  // (see cancelRun), and then never starts; so does one whose run was cancelled
+  // before it was queued.
+  const enqueueUpload = (task: () => Promise<void>, onSkipped?: () => void, sid?: string): Promise<void> => {
+    const ownerId = user?.id ?? null;
+    const queuedController = createAccountUploadController(ownerId);
+    const ticket = Symbol(sid);
+    if (sid) queuedUploads.set(sid, (queuedUploads.get(sid) ?? new Set<symbol>()).add(ticket));
+    const turn = uploadChainRef.current
       .catch(() => {})
-      .then(task)
-      .catch(() => {});
+      .then(() => {
+        if (sid) {
+          const tickets = queuedUploads.get(sid);
+          if (!tickets?.delete(ticket)) { onSkipped?.(); return; } // cancelled while it waited
+          if (tickets.size === 0) queuedUploads.delete(sid);
+          if (runCancelled(sid)) {
+            // Cancelled before it was queued, so Cancel had no ticket to take
+            // back: drop what it registered, and the resumable copy a late
+            // write may have put back.
+            uploadRemainingRef.current.delete(sid);
+            setPhase(sid);
+            void deletePendingUpload(sid);
+            onSkipped?.();
+            return;
+          }
+        }
+        if (queuedController.signal.aborted || !isUploadAccountCurrent(ownerId)) {
+          if (sid) { uploadRemainingRef.current.delete(sid); setPhase(sid); }
+          onSkipped?.();
+          return;
+        }
+        return task();
+      })
+      .catch(() => { onSkipped?.(); })
+      .finally(() => queuedController.abort());
+    uploadChainRef.current = turn;
+    return turn;
   };
+
+  // Ask the server to delete what a session's upload left there: the chunks, or
+  // the assembled file. The server keeps a scan that was run, and holds the
+  // deletion for a finalize still assembling the file. Keepalive, so it outlives
+  // a page that is being left. A request the server did not answer for good (the
+  // sign-in had lapsed, another tab had signed in to another account, the network
+  // dropped, it erred or was busy) deleted nothing, and is kept to be made again
+  // at the account's next sign-in or page load. So is one whose account signed out
+  // or changed before it could be sent.
+  const discardServerUpload = (sid: string) => {
+    const ownerId = user?.id ?? null;
+    if (!ownerId) return;
+    if (!isUploadAccountCurrent(ownerId)) {
+      queueDiscardAfterSignIn(sid, ownerId);
+      return;
+    }
+    fetch(`${API_BASE}/api/discard-upload/${sid}`, {
+      method: "POST",
+      credentials: "include",
+      headers: { "X-Upload-Owner": ownerId },
+      keepalive: true,
+    })
+      .then(async (res) => {
+        // A 409 also answers a scan that a run has taken, which is final.
+        const accountChanged = res.status === 409
+          && ((await res.json().catch(() => null)) as { code?: unknown } | null)?.code === "account_changed";
+        const again = accountChanged || res.status === 401 || res.status === 408 || res.status === 429 || res.status >= 500;
+        if (again) queueDiscardAfterSignIn(sid, ownerId);
+        else forgetQueuedDiscard(sid, ownerId);
+      })
+      .catch(() => queueDiscardAfterSignIn(sid, ownerId));
+  };
+
+  // Cancel a session's job on the server, for a run cancelled while its run
+  // request was out: the request reached the server, so the job is there by
+  // now, and the Cancel that already went out found none to stop.
+  const cancelServerJob = (sid: string) => {
+    const ownerId = user?.id ?? null;
+    if (!ownerId || !isUploadAccountCurrent(ownerId)) return;
+    fetch(`${API_BASE}/api/cancel-inference/${sid}`, {
+      method: "POST",
+      credentials: "include",
+      headers: { "X-Upload-Owner": ownerId },
+      keepalive: true,
+    }).catch(() => {});
+  };
+
+  // Take back one background pre-upload: stop it, then, once the attempt has
+  // stopped, have the server delete whatever it received.
+  const discardPreUpload = (entry: { sid: string; cancel: () => void; started: boolean; attempt?: Promise<string | null> }) => {
+    entry.cancel();
+    if (entry.started) void (entry.attempt ?? Promise.resolve(null)).then(() => discardServerUpload(entry.sid));
+  };
+
+  // The status line is one line for the whole page, set by whichever run last
+  // wrote to it. A run that ends without a word (a Cancel from another tab, or
+  // one stopped at dispatch) clears it only if it is still the run's own.
+  const clearRunMessage = (...own: string[]) => setMessage((now) => (own.includes(now) ? "" : now));
 
   const setPhase = (sid: string, phase?: string) =>
     setSessionPhases((prev) => {
@@ -533,9 +1100,118 @@ const UploadPage: React.FC = () => {
 
   const allowedExtensions = [".nii", ".nii.gz"];
 
+  const loadSample = async () => {
+    if (!ensureAccount() || sampleAbortRef.current || !user?.id) return;
+    const ownerId = user.id;
+    const sid = crypto.randomUUID();
+    const controller = createAccountUploadController(ownerId);
+    const transport = createAccountUploadController(ownerId);
+    sampleAbortRef.current = controller;
+    sampleTransportsRef.current.add(transport);
+    setSampleLoading(true);
+    setSelectionMessage("");
+    let selected = false;
+    let timedOut = false;
+    // Cancel is immediate in the UI. Let the tiny POST settle so any late
+    // successful copy can be released; switching accounts aborts transport too.
+    const stopSelection = () => {
+      if (sampleAbortRef.current === controller) {
+        sampleAbortRef.current = null;
+        if (isUploadAccountCurrent(ownerId)) setSampleLoading(false);
+      }
+      if (!selected) void releaseStagedSample(sid, ownerId);
+    };
+    controller.signal.addEventListener("abort", stopSelection, { once: true });
+    const timer = window.setTimeout(() => {
+      timedOut = !controller.signal.aborted;
+      controller.abort();
+      transport.abort();
+    }, SAMPLE_TIMEOUT_MS);
+    try {
+      const sample = await stageSample(sid, ownerId, controller.signal, transport.signal);
+      assertUploadAccount(ownerId, controller.signal);
+      stagedSamplesRef.current.set(sid, sample);
+      selected = true;
+      setSelectedItems((previous) => [...previous, { id: sid, kind: "sample", sample }]);
+      setSelectionMessage(`Sample case ${itemToId({ case_id: sample.caseId })} is ready on the server. Select Run to start inference, or Preview to inspect the scan.`);
+    } catch (error) {
+      if (isUploadAccountCurrent(ownerId) && (!controller.signal.aborted || timedOut)) {
+        setSelectionMessage(timedOut ? "Preparing the sample timed out. Please try again."
+          : error instanceof Error ? error.message : "The sample could not be prepared.");
+      }
+    } finally {
+      window.clearTimeout(timer);
+      controller.signal.removeEventListener("abort", stopSelection);
+      if (!selected) void releaseStagedSample(sid, ownerId);
+      if (sampleAbortRef.current === controller) {
+        sampleAbortRef.current = null;
+        if (isUploadAccountCurrent(ownerId)) setSampleLoading(false);
+      }
+      sampleTransportsRef.current.delete(transport);
+      transport.abort();
+      controller.abort();
+    }
+  };
+
   /* ── File handling ── */
+  // Shared by Upload NIfTI, a drop of NIfTI files and a folder of them: adds
+  // the usable files and says why any other was left out. Returns that message.
+  const addNiftiFiles = (files: File[]) => {
+    folderNoteSeq.current++;
+    const usable: File[] = [];
+    const reasons: string[] = [];
+    for (const f of files) {
+      const reason = unusableNiftiReason(f, CHUNK_SIZE);
+      if (reason) reasons.push(reason);
+      else usable.push(f);
+    }
+    if (usable.length > 0) {
+      track("upload_files_selected");
+      clearSelectionMessage();
+      setSelectedItems((prev) => [
+        ...prev,
+        ...usable.map((f) => ({
+          id: crypto.randomUUID(),
+          kind: "nifti" as const,
+          file: f,
+        })),
+      ]);
+    }
+    const left =
+      reasons.length === 0
+        ? ""
+        : reasons.length === 1
+          ? reasons[0]
+          : `${reasons[0]} ${reasons.length - 1} other ${reasons.length === 2 ? "file was" : "files were"} also left out.`;
+    if (left) setSelectionMessage(left);
+    return left;
+  };
+
+  // A folder holds either NIfTI scans or DICOM slices. NIfTI files in it win:
+  // looksLikeDicom would otherwise take an extensionless README as a slice.
+  // Hidden files (macOS "._scan.nii.gz" sidecars) are not scans, so they never
+  // count as NIfTI. A DICOM series set aside for a NIfTI file is said so, not dropped.
+  const addFolderFiles = (files: File[]) => {
+    const nifti = files.filter(
+      (file) => !file.name.startsWith(".") && allowedExtensions.some((ext) => file.name.toLowerCase().endsWith(ext)),
+    );
+    if (nifti.length === 0) {
+      addDicomFiles(files);
+      return;
+    }
+    const shown = addNiftiFiles(nifti);
+    // Two or more real slices make a series; a README and a LICENSE do not. The
+    // count reads the files, so the note follows only while the status line
+    // still says what this pick left there.
+    const seq = ++folderNoteSeq.current;
+    void countDicomSlices(files).then((slices) => {
+      if (slices < 2 || seq !== folderNoteSeq.current || (selectionMessageRef.current ?? "") !== shown) return;
+      const note = `The ${slices} DICOM slices in that folder were left out because it also holds a NIfTI file. To view the slices, select a folder with only the slices.`;
+      setSelectionMessage(shown ? `${shown} ${note}` : note);
+    });
+  };
+
   const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
-    if (!ensureAccount()) { e.target.value = ""; return; }
     if (!e.target.files) return;
     const filteredFiles = Array.from(e.target.files).filter((file) =>
       allowedExtensions.some((ext) => file.name.toLowerCase().endsWith(ext)),
@@ -547,43 +1223,62 @@ const UploadPage: React.FC = () => {
     // so nothing here even runs and the picker just quietly does nothing.
     e.target.value = "";
     if (filteredFiles.length === 0) {
-      alert("Please select .nii or .nii.gz files only");
+      setSelectionMessage("Please select .nii or .nii.gz files only");
       return;
     }
-    track("upload_files_selected");
-    setSelectedItems((prev) => [
-      ...prev,
-      ...filteredFiles.map((f) => ({
-        id: crypto.randomUUID(),
-        kind: "nifti" as const,
-        file: f,
-      })),
-    ]);
+    addNiftiFiles(filteredFiles);
   };
 
-  const handleDrop = useCallback((e: React.DragEvent) => {
+  const handleDrop = (e: React.DragEvent) => {
     e.preventDefault();
     setIsDragOver(false);
-    // Inlined (not via ensureAccount) so the memoized closure sees fresh auth.
-    if (!isAuthenticated) { promptAuth(); return; }
     if (!e.dataTransfer.files) return;
-    const filteredFiles = Array.from(e.dataTransfer.files).filter((file) =>
+    const dropped = Array.from(e.dataTransfer.files);
+    const filteredFiles = dropped.filter((file) =>
       allowedExtensions.some((ext) => file.name.toLowerCase().endsWith(ext)),
     );
+    const refuse = () => setSelectionMessage("Please drop .nii or .nii.gz files or a DICOM series");
     if (filteredFiles.length === 0) {
-      alert("Please drop .nii or .nii.gz files only");
+      // A DICOM drop: loose slices arrive as files, a folder as one directory
+      // entry that has to be walked (entries are only readable during the drop).
+      const entries = Array.from(e.dataTransfer.items ?? [])
+        .map((item) => item.webkitGetAsEntry?.() ?? null)
+        .filter((entry): entry is FileSystemEntry => entry !== null);
+      if (entries.some((entry) => entry.isDirectory)) {
+        readDroppedEntries(entries)
+          .then(addFolderFiles)
+          .catch(() => setSelectionMessage("Couldn't read that DICOM folder. Use Upload DICOM, then choose the folder."));
+        return;
+      }
+      if (dropped.some(looksLikeDicom)) {
+        // A README or a LICENSE has no extension either: only files that read
+        // as DICOM make a series.
+        void countDicomSlices(dropped).then((slices) => (slices > 0 ? addDicomFiles(dropped) : refuse()));
+        return;
+      }
+      refuse();
       return;
     }
-    track("upload_files_selected");
-    setSelectedItems((prev) => [
-      ...prev,
-      ...filteredFiles.map((f) => ({
-        id: crypto.randomUUID(),
-        kind: "nifti" as const,
-        file: f,
-      })),
-    ]);
-  }, [isAuthenticated, promptAuth]);
+    const shown = addNiftiFiles(filteredFiles);
+    // NIfTI files win, as in a folder; slices dropped with them, loose or in a
+    // folder, are left out, and the status line says so. Only files that read as
+    // DICOM are counted (a README or a LICENSE is not a slice). The count reads
+    // the files, so the note follows only while the status line still says what
+    // this drop left there.
+    const rest = Array.from(e.dataTransfer.items ?? [])
+      .map((item) => item.webkitGetAsEntry?.() ?? null)
+      .filter((entry): entry is FileSystemEntry => entry !== null)
+      .filter((entry) => entry.isDirectory || !allowedExtensions.some((ext) => entry.name.toLowerCase().endsWith(ext)));
+    const seq = ++folderNoteSeq.current;
+    void readDroppedEntries(rest)
+      .then(countDicomSlices)
+      .then((slices) => {
+        if (slices === 0 || seq !== folderNoteSeq.current || (selectionMessageRef.current ?? "") !== shown) return;
+        const note = `${slices} dropped DICOM ${slices === 1 ? "slice was" : "slices were"} left out. To add a DICOM series, drop it on its own.`;
+        setSelectionMessage(shown ? `${shown} ${note}` : note);
+      })
+      .catch(() => {});
+  };
 
   const handleDragOver = useCallback((e: React.DragEvent) => {
     e.preventDefault();
@@ -595,9 +1290,16 @@ const UploadPage: React.FC = () => {
   }, []);
 
   const removeItem = (id: string) => {
+    const sample = stagedSamplesRef.current.get(id);
+    if (sample) {
+      stagedSamplesRef.current.delete(id);
+      void releaseStagedSample(sample.sessionId, sample.ownerId);
+      clearSelectionMessage();
+    }
     const pre = itemUploadRef.current.get(id);
     if (pre) {
-      uploadAbortRef.current.get(pre.sid)?.abort();
+      // Removed before Run: nothing will use what it already sent.
+      discardPreUpload(pre);
       itemUploadRef.current.delete(id);
     }
     setSelectedItems((prev) => prev.filter((item) => item.id !== id));
@@ -618,20 +1320,22 @@ const UploadPage: React.FC = () => {
   // gives us File objects. Folder support differs among browsers, but the upload
   // pipeline itself must not.
   const addDicomFiles = (files: File[]) => {
+    folderNoteSeq.current++;
     const candidates = files.filter(looksLikeDicom);
     if (!candidates.length) {
-      alert(
-        "No DICOM files found. Pick the folder holding the .dcm slices — or, on a phone or tablet (where folders can't be picked), select the slice files themselves.",
+      setSelectionMessage(
+        "No DICOM files found. Choose the folder containing the .dcm slices. If your device cannot select folders, select the slice files instead.",
       );
       return;
     }
+    clearSelectionMessage();
     setSelectedItems((prev) => [
       ...prev,
       {
         id: crypto.randomUUID(),
         kind: "dicom",
         files: candidates,
-        label: `DICOM series (${candidates.length} slices)`,
+        label: `DICOM series (${candidates.length} ${candidates.length === 1 ? "slice" : "slices"})`,
       },
     ]);
   };
@@ -640,8 +1344,6 @@ const UploadPage: React.FC = () => {
   // native folder chooser, browsers with webkitdirectory use that, and every
   // remaining browser falls back to selecting the individual slices.
   const chooseDicomFiles = async () => {
-    if (!ensureAccount()) return;
-
     const picker = (window as DirectoryPickerWindow).showDirectoryPicker;
     if (picker) {
       try {
@@ -649,12 +1351,12 @@ const UploadPage: React.FC = () => {
         // with Window as their receiver. Calling the detached function throws
         // "Illegal invocation" in Chromium, making this button appear inert.
         const directory = await picker.call(window);
-        addDicomFiles(await readDirectoryFiles(directory));
+        addFolderFiles(await readDirectoryFiles(directory));
       } catch (err) {
         // Cancelling the native chooser is a normal no-op, not an upload error.
         if (err instanceof DOMException && err.name === "AbortError") return;
         console.error("DICOM directory selection failed", err);
-        setMessage(
+        setSelectionMessage(
           "Couldn't read that DICOM folder. Select DICOM again, then choose all slices in the folder.",
         );
       }
@@ -674,13 +1376,9 @@ const UploadPage: React.FC = () => {
   const handleDicomInferenceSelect = (
     e: React.ChangeEvent<HTMLInputElement>,
   ) => {
-    if (!ensureAccount()) {
-      e.target.value = "";
-      return;
-    }
     const files = Array.from(e.target.files ?? []);
     e.target.value = ""; // allow re-picking the same folder later
-    addDicomFiles(files);
+    addFolderFiles(files);
   };
 
   /* ── Inference polling (one timer per session) ── */
@@ -725,6 +1423,12 @@ const UploadPage: React.FC = () => {
   const clearEtaTracking = (sid: string) => {
     runningStartedAtRef.current.delete(sid);
     sessionFileSizeRef.current.delete(sid);
+    forgetScanTiming(sid);
+    setEtaInputs((prev) => {
+      if (!(sid in prev)) return prev;
+      const { [sid]: _dropped, ...rest } = prev;
+      return rest;
+    });
     setDurationEstimates((prev) => {
       if (!(sid in prev)) return prev;
       const { [sid]: _dropped, ...rest } = prev;
@@ -732,10 +1436,10 @@ const UploadPage: React.FC = () => {
     });
   };
 
-  const finishSession = (sid: string) => {
+  const finishSession = (sid: string, updatedAt?: unknown) => {
     stopPolling(sid);
     setPhase(sid);
-    setRecentUploads(updateRecentUploadStatus(sid, "Completed"));
+    setRecentUploads(updateRecentUploadStatus(sid, "Completed", user?.id ?? null, updatedAt));
     setSessionId(sid);
     setInferenceCompleted(true);
     // Deliberately does NOT navigate to the viewer - a finished run just sits
@@ -746,16 +1450,38 @@ const UploadPage: React.FC = () => {
   };
 
   const startInferencePolling = (sid: string, model: string) => {
+    // Only the page that is showing polls. A run request the page left behind
+    // finishes in its old closures, and a poller started there would run on with
+    // nobody looking, next to the one the returned page starts for the same
+    // session once that request has settled.
+    if (!mountedRef.current) return;
     stopPolling(sid);
     const generation = Symbol(sid);
     pollGenerationRef.current.set(sid, generation);
     let notFoundCount = 0;
+    // This poller watched the run wait in the queue, so the moment it turns
+    // to "running" is a start it saw, not one it came in the middle of.
+    let sawQueued = false;
     const poll = async () => {
       try {
         const res = await fetch(`${API_BASE}/api/inference-status/${sid}`, {
           credentials: "include",
         });
+        // The sign-in has lapsed (or was ended in another tab), so every further
+        // poll would be refused the same way. Stop, sign the page out as the
+        // server already has, and ask for sign-in: once someone signs in, the
+        // account's runs are followed again.
+        if (res.status === 401) {
+          if (pollGenerationRef.current.get(sid) !== generation) return;
+          stopPolling(sid);
+          setPhase(sid);
+          setQueuePosition(sid);
+          window.dispatchEvent(new Event("bodymaps:session-expired"));
+          promptAuth();
+          return;
+        }
         const data = await parseApiResponse(res);
+        if (pollGenerationRef.current.get(sid) !== generation) return;
         const status = (data.status || "").toLowerCase();
 
         // The server doesn't know this session: the upload never finished
@@ -768,9 +1494,9 @@ const UploadPage: React.FC = () => {
             setPhase(sid);
             setQueuePosition(sid);
             clearEtaTracking(sid);
-            setRecentUploads(updateRecentUploadStatus(sid, "Failed"));
+            setRecentUploads(updateRecentUploadStatus(sid, "Failed", user?.id ?? null));
             setMessage(
-              "Session no longer exists on the server - marked as Failed.",
+              "This session no longer exists on the server. The run was marked as failed.",
             );
           }
           return;
@@ -780,28 +1506,53 @@ const UploadPage: React.FC = () => {
         if (!res.ok)
           throw new Error(data.error || data.status || "Status check failed");
 
+        // Ignore a delayed response from a previous attempt before terminal
+        // cleanup can stop the current attempt's poller or replace its stages.
+        const version = readJobUpdatedAt(data.updated_at);
+        const knownVersion = loadRecentUploads(user?.id ?? null).find(u => u.sessionId === sid)?.serverUpdatedAt;
+        if (version !== undefined && knownVersion !== undefined && version < knownVersion) return;
+        const stages = readPipelineStages(data.pipeline_stages);
+        if (stages) setRecentUploads(updateRecentUploadStages(sid, stages, user?.id ?? null, data.updated_at));
+
         if (status === "completed") {
           setQueuePosition(sid);
           clearEtaTracking(sid);
-          finishSession(sid);
+          finishSession(sid, data.updated_at);
         } else if (status === "failed") {
           stopPolling(sid);
           setPhase(sid);
           setQueuePosition(sid);
           clearEtaTracking(sid);
-          setRecentUploads(updateRecentUploadStatus(sid, "Failed"));
-          setMessage(`Inference failed${data.error ? `: ${data.error}` : ""}`);
+          setRecentUploads(updateRecentUploadStatus(sid, "Failed", user?.id ?? null, data.updated_at));
+          // The job's error is written for operators; the page says what to do.
+          if (data.error) console.error("Inference failed:", data.error);
+          setMessage("The scan couldn't be processed. Run it again.");
         } else if (status === "cancelled") {
           // Cancelled elsewhere (another tab, or the backend) - reflect it.
           stopPolling(sid);
           setPhase(sid);
           setQueuePosition(sid);
           clearEtaTracking(sid);
-          setRecentUploads(updateRecentUploadStatus(sid, "Cancelled"));
+          setRecentUploads(updateRecentUploadStatus(sid, "Cancelled", user?.id ?? null, data.updated_at));
         } else if (status === "queued" || status === "running") {
+          if (status === "queued") sawQueued = true;
           if (status === "running" && !runningStartedAtRef.current.has(sid)) {
-            runningStartedAtRef.current.set(sid, Date.now());
-            fetchDurationEstimate(sid, model, sessionFileSizeRef.current.get(sid));
+            // When the model step began: the server's own time for it when the
+            // reply has one, else now for a run this page started or watched
+            // leave the queue, else what a page that saw the start saved. A run
+            // joined while running with none of these has no honest start to
+            // count from, so no estimate is drawn and the next poll asks again.
+            const saved = loadScanTiming(sid);
+            const sizeBytes = sessionFileSizeRef.current.get(sid) ?? saved?.sizeBytes;
+            const serverStart = Date.parse(stages?.find((stage) => stage.id === "segmentation")?.started_at ?? "");
+            const sawStart = sessionFileSizeRef.current.has(sid) || sawQueued;
+            const startedAt = Number.isFinite(serverStart) ? serverStart : sawStart ? Date.now() : saved?.startedAt;
+            if (startedAt !== undefined) {
+              runningStartedAtRef.current.set(sid, startedAt);
+              saveScanTiming(sid, { startedAt, sizeBytes });
+              setEtaInputs((prev) => ({ ...prev, [sid]: { startedAt, sizeBytes } }));
+              fetchDurationEstimate(sid, model, sizeBytes);
+            }
           }
           setPhase(sid, status);
           setQueuePosition(
@@ -828,36 +1579,75 @@ const UploadPage: React.FC = () => {
     pollTimersRef.current.set(sid, timer);
   };
 
-  // Cancel one run, whatever phase it's in: aborts an in-flight upload or
-  // kills a queued/running server job.
-  const cancelRun = (upload: RecentUpload) => {
+  // Cancel one run, whatever phase it's in: aborts an in-flight upload, takes
+  // a waiting one out of the line, or kills a queued/running server job.
+  // `quiet` leaves the status line to a caller cancelling several at once.
+  const cancelRun = (upload: RecentUpload, { quiet = false } = {}) => {
     const sid = upload.sessionId;
+    const ownerId = user?.id ?? null;
     track("upload_cancel_inference");
     stopPolling(sid);
     setPhase(sid);
     setQueuePosition(sid);
     clearEtaTracking(sid);
 
-    const controller = uploadAbortRef.current.get(sid);
-    if (controller) controller.abort();
+    cancelSessionUpload(sid);
+    admissionRetriesRef.current.delete(sid);
     deletePendingUpload(sid);
 
     // Fire-and-forget: if the job never reached the server (upload phase)
-    // this 404s, which is fine - the client side is already torn down.
+    // this 404s, which is fine - the client side is already torn down. What
+    // that upload left on the server is then deleted, since no job will ever
+    // use it.
     fetch(`${API_BASE}/api/cancel-inference/${sid}`, {
       method: "POST",
       credentials: "include",
-    }).catch(
-      () => {},
-    );
+    })
+      .then(async (res) => {
+        if (!res.ok) {
+          discardServerUpload(sid);
+          return;
+        }
+        // The status poll only looks every 2.5 s, so the scan can have
+        // finished a moment before Cancel was pressed. The server then says
+        // so instead of cancelling, and the card follows it: its result
+        // exists and the scan was spent.
+        const data = await res.json().catch(() => null);
+        if (data?.status === "completed") {
+          finishSession(sid);
+          setMessage("It had already finished.");
+        } else if (data?.status === "failed") {
+          setRecentUploads(updateRecentUploadStatus(sid, "Failed", ownerId));
+          setMessage("The scan couldn't be processed. Run it again.");
+        }
+      })
+      .catch(() => {});
 
     if (foregroundUploadSidRef.current === sid) {
       foregroundUploadSidRef.current = null;
       setIsUploading(false);
     }
-    setRecentUploads(updateRecentUploadStatus(sid, "Cancelled"));
-    setMessage(`Cancelled ${upload.label}`);
+    setRecentUploads(updateRecentUploadStatus(sid, "Cancelled", ownerId));
+    // Only now, so a tab that acts on it reads the card as Cancelled.
+    announceCancel(sid, ownerId);
+    if (!quiet) setMessage(`Cancelled ${upload.label}`);
   };
+
+  // Another tab cancelled a run this page may be showing or carrying. Its
+  // upload is already stopped (see helpers/uploadTabState); what is left is
+  // this page's own polling, phase and cards.
+  useEffect(() => onCancelFromOtherTab(({ sid, ownerId }) => {
+    if (ownerId !== (user?.id ?? null)) return;
+    stopPolling(sid);
+    setPhase(sid);
+    setQueuePosition(sid);
+    clearEtaTracking(sid);
+    if (foregroundUploadSidRef.current === sid) {
+      foregroundUploadSidRef.current = null;
+      setIsUploading(false);
+    }
+    setRecentUploads(loadRecentUploads(ownerId));
+  }), [user?.id]);
 
   useEffect(() => {
     // Resume every in-flight run - there can be several in parallel. Uploads
@@ -865,62 +1655,154 @@ const UploadPage: React.FC = () => {
     // (not polled - the server has no job for them yet); the rest are already
     // inferencing server-side, so we reconnect their pollers.
     let cancelled = false;
-    (async () => {
-      const processing = loadRecentUploads().filter(
-        (u) => u.status === "Processing",
-      );
-      const pending = await loadPendingUploads();
-      if (cancelled) return;
-      const pendingById = new Map(pending.map((p) => [p.sessionId, p]));
-
-      for (const u of processing) {
-        const p = pendingById.get(u.sessionId);
+    const ownerId = user?.id ?? null;
+    const resumed = new Set<string>();
+    // Ends the waits on sessions another tab is carrying when this run of the
+    // effect is over.
+    const stopWaiting = new AbortController();
+    // Takes up a session that an earlier mount of this page was still uploading
+    // or starting when this one opened, once that has ended: the state it left
+    // behind decides what, if anything, is still to do.
+    const takeUpAfter = async (u: RecentUpload) => {
+      if (cancelled || getRecentUploadsAccount() !== ownerId) return;
+      const latest = loadRecentUploads(ownerId);
+      setRecentUploads(latest);
+      setPhase(u.sessionId);
+      if (latest.find((r) => r.sessionId === u.sessionId)?.status !== "Processing") return;
+      const left = (await loadPendingUploads()).find((p) => p.sessionId === u.sessionId);
+      if (cancelled || getRecentUploadsAccount() !== ownerId) return;
+      resumeOne(u, left);
+    };
+    const resumeOne = (u: RecentUpload, p: PendingUpload | undefined) => {
+      if (u.serverSynced) {
+        // /me/jobs already proved the job exists. An old IndexedDB upload
+        // cursor must never cause us to submit that inference a second time.
+        startInferencePolling(u.sessionId, u.model);
+        return;
+      }
+      const held = sessionReleased(u.sessionId);
+      if (held) {
+        // Still uploading or starting from before the page was left and opened
+        // again. Starting it here too would send the file twice, or poll for a
+        // job that does not exist yet, so wait for it and carry on from there.
+        setPhase(u.sessionId, "uploading");
+        void held.then(() => takeUpAfter(u));
+        return;
+      }
+      void (async () => {
+        // Another tab on /upload can be carrying this session (the holds only
+        // see this tab): resuming its upload would send the file twice, and
+        // polling before it has sent the run request would fail the run. Leave
+        // it to that tab, and take it up if that tab finishes or closes.
+        const release = p ? holdSession(u.sessionId) : undefined;
+        const free = p ? await holdsTabLock(u.sessionId) : await sessionFreeAcrossTabs(u.sessionId);
+        if (!free || cancelled) {
+          release?.();
+          if (cancelled) return;
+          setPhase(u.sessionId, "waiting");
+          await waitForSessionLock(u.sessionId, stopWaiting.signal);
+          await takeUpAfter(u);
+          return;
+        }
+        if (runCancelled(u.sessionId)) {
+          // Cancelled while the lock was being asked for; p is what was stored
+          // before, and what it uploaded is nobody's now.
+          release?.();
+          setPhase(u.sessionId);
+          if (p) {
+            void deletePendingUpload(u.sessionId);
+            discardServerUpload(u.sessionId);
+          }
+          return;
+        }
         if (p?.uploadedFilename) {
           // Fully uploaded, but the tab closed before its job was created. The
           // file is already on the server - just replay the inference call. Not
           // queued behind the resuming uploads: it costs one POST and getting it
           // into the GPU queue now is the whole point.
-          dispatchInference(p.sessionId, p.model, p.uploadedFilename, false);
+          void dispatchInference(p.sessionId, p.model, p.uploadedFilename, false, p.pipeline).finally(release);
         } else if (p) {
           setPhase(u.sessionId, "waiting");
           uploadRemainingRef.current.set(p.sessionId, p.file.size);
-          enqueueUpload(() => runUpload(p, false)); // resume the upload
+          // Read back from IndexedDB, so a reload in the middle loses nothing.
+          void enqueueUpload(() => {
+            uploadResumableRef.current = true;
+            return runUpload(p, false);
+          }, undefined, p.sessionId).then(release); // resume the upload
         } else {
           startInferencePolling(u.sessionId, u.model); // resume polling
         }
+      })();
+    };
+    const resume = async (sessionIds?: Set<string>) => {
+      if (!ownerId || getRecentUploadsAccount() !== ownerId) return;
+      const processing = loadRecentUploads(ownerId).filter(
+        (u) => u.status === "Processing" && (!sessionIds || sessionIds.has(u.sessionId)),
+      );
+      const pending = await loadPendingUploads();
+      if (cancelled || getRecentUploadsAccount() !== ownerId) return;
+      const pendingById = new Map(pending.map((p) => [p.sessionId, p]));
+
+      for (const u of processing) {
+        // A verified newer server attempt may reuse the same session ID after
+        // its previous poller finished. Only reconnect; never replay an upload.
+        if ((resumed.has(u.sessionId) && !(sessionIds?.has(u.sessionId) && u.serverSynced)) || pollTimersRef.current.has(u.sessionId)
+          || (uploadAbortRef.current.has(u.sessionId) && !sessionReleased(u.sessionId))) continue;
+        resumed.add(u.sessionId);
+        resumeOne(u, pendingById.get(u.sessionId));
       }
 
-      // Clean up IndexedDB entries whose card no longer exists (deleted or
-      // trimmed off the 8-entry list) so the store can't leak.
-      const known = new Set(loadRecentUploads().map((u) => u.sessionId));
-      pending
-        .filter((p) => !known.has(p.sessionId))
-        .forEach((p) => deletePendingUpload(p.sessionId));
+      // Pending uploads may belong to another signed-in account on this device.
+      // Resume only this account's scoped history; never prune other accounts'
+      // IndexedDB files just because their cards are not visible here.
 
       if (processing.length > 0) {
         // Keep a session id bound for the action bar, but don't surface a
         // "Reconnected · N runs" message — the processing summary bar shows this.
         setSessionId(processing[0].sessionId);
       }
-    })();
+    };
+    // Legacy history is imported only after the server confirms ownership.
+    // That request can finish after this page mounts; resume just those new IDs.
+    const onMigrated = (event: Event) => {
+      const detail = (event as CustomEvent<RecentUploadsMigratedDetail>).detail;
+      if (detail?.ownerId === ownerId) void resume(new Set(detail.sessionIds));
+    };
+    window.addEventListener(RECENT_UPLOADS_MIGRATED, onMigrated);
+    void resume();
     return () => {
       cancelled = true;
+      stopWaiting.abort();
+      window.removeEventListener(RECENT_UPLOADS_MIGRATED, onMigrated);
       stopAllPolling();
     };
-  }, []);
+  }, [user?.id]);
+
+  // Deletions the server has not answered for good wait in this browser (see
+  // discardServerUpload): each is sent again at its account's sign-ins and page
+  // loads. Keyed on the user object, which every sign-in replaces, so signing in
+  // again to the same account after a lapsed sign-in sends them too.
+  useEffect(() => {
+    if (!user?.id) return;
+    queuedDiscards(user.id).forEach((sid) => discardServerUpload(sid));
+    // discardServerUpload reads the account it is keyed on and refs only.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user]);
 
   // Only warn before an unload if the current upload could NOT be stored in
   // IndexedDB (quota/private-mode) - otherwise an interrupted upload resumes
-  // automatically on reopen, so no scary dialog is needed.
+  // automatically on reopen, so no scary dialog is needed. closeInfo.active
+  // also covers bytes an earlier mount of this page is still sending, which
+  // never set this mount's isUploading.
   useEffect(() => {
-    if (!isUploading || uploadResumableRef.current) return;
+    if (!(isUploading || closeInfo.active) || uploadResumableRef.current) return;
     const handler = (e: BeforeUnloadEvent) => {
       e.preventDefault();
       e.returnValue = "";
     };
     window.addEventListener("beforeunload", handler);
     return () => window.removeEventListener("beforeunload", handler);
-  }, [isUploading]);
+  }, [isUploading, closeInfo.active]);
 
   // "Safe to close" estimate. Only the upload needs this tab: once a file is
   // dispatched it lives in the server's DB-backed job queue behind the GPU lock,
@@ -942,12 +1824,15 @@ const UploadPage: React.FC = () => {
         remaining += bytes;
       });
       const active = uploadRemainingRef.current.size > 0;
-      setCloseInfo({
-        active,
-        // Below ~1 KB/s the estimate is noise (or the connection stalled) -
-        // show "uploading" with no number rather than an absurd one.
-        eta: active && rate > 1024 ? Math.max(1, Math.round(remaining / rate)) : null,
-      });
+      // Below ~1 KB/s the estimate is noise (or the connection stalled) -
+      // show "uploading" with no number rather than an absurd one.
+      const eta = active && rate > 1024 ? Math.max(1, Math.round(remaining / rate)) : null;
+      // Hand back the same object when nothing changed so React skips the
+      // render: a fresh {active:false, eta:null} every second re-rendered
+      // this whole page once a second while it sat idle.
+      setCloseInfo((prev) =>
+        prev.active === active && prev.eta === eta ? prev : { active, eta },
+      );
     }, 1000);
     return () => clearInterval(timer);
   }, []);
@@ -965,30 +1850,129 @@ const UploadPage: React.FC = () => {
     return () => document.removeEventListener("mousedown", handler);
   }, [modelDropOpen]);
 
-  useEffect(() => {
-    if (!preDropOpen) return;
-    const handler = (e: MouseEvent) => {
-      if (preDropRef.current && !preDropRef.current.contains(e.target as Node))
-        setPreDropOpen(false);
-    };
-    document.addEventListener("mousedown", handler);
-    return () => document.removeEventListener("mousedown", handler);
-  }, [preDropOpen]);
-
-  useEffect(() => {
-    if (!postDropOpen) return;
-    const handler = (e: MouseEvent) => {
-      if (
-        postDropRef.current &&
-        !postDropRef.current.contains(e.target as Node)
-      )
-        setPostDropOpen(false);
-    };
-    document.addEventListener("mousedown", handler);
-    return () => document.removeEventListener("mousedown", handler);
-  }, [postDropOpen]);
-
   /* ── Upload (chunked) ── */
+  useEffect(() => {
+    const closeMenus = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      if (modelDropOpen) modelDropRef.current?.querySelector<HTMLButtonElement>("button")?.focus();
+      setModelDropOpen(false);
+    };
+    document.addEventListener("keydown", closeMenus);
+    return () => document.removeEventListener("keydown", closeMenus);
+  }, [modelDropOpen]);
+
+  useEffect(() => {
+    const target = couponRefocusRef.current;
+    if (couponBusy || !target) return;
+    couponRefocusRef.current = null;
+    // Only when focus was lost; someone who moved on meanwhile keeps their place.
+    if (!keyboardFocusLost()) return;
+    if (target === "input") {
+      couponInputRef.current?.focus();
+      return;
+    }
+    const menu = modelDropRef.current?.querySelector<HTMLElement>("#segmentation-options");
+    (menu?.querySelector<HTMLElement>('[role="button"].selected') ?? menu?.querySelector<HTMLElement>('[role="button"]'))?.focus();
+  }, [couponBusy]);
+
+  const focusComposer = useCallback(() => {
+    const target = document.querySelector<HTMLButtonElement>("[data-composer-focus]");
+    document.getElementById("scan-composer")?.scrollIntoView?.({ block: "start", behavior: "auto" });
+    target?.focus({ preventScroll: true });
+  }, []);
+  useEffect(() => {
+    window.addEventListener("bodymaps:focus-composer", focusComposer);
+    const timer = window.location.hash === "#scan-composer" ? window.setTimeout(focusComposer, 0) : undefined;
+    return () => { window.removeEventListener("bodymaps:focus-composer", focusComposer); window.clearTimeout(timer); };
+  }, [focusComposer]);
+  useEffect(() => {
+    if (!location.state?.newWorkspaceRun && !location.state?.workspaceRunId) return;
+    if (consumedWorkspaceRequest.current === location.key) return;
+    consumedWorkspaceRequest.current = location.key;
+    const { newWorkspaceRun, workspaceRunId, ...state } = location.state;
+    if (newWorkspaceRun) {
+      sampleAbortRef.current?.abort();
+      sampleAbortRef.current = null;
+      setSampleLoading(false);
+      // A submitted batch clears its selection before admitting each scan.
+      // Release only what is still in the composer, never a later batch item
+      // whose admission has not started yet.
+      for (const item of selectedItems) {
+        const sample = stagedSamplesRef.current.get(item.id);
+        if (sample) {
+          stagedSamplesRef.current.delete(item.id);
+          void releaseStagedSample(sample.sessionId, sample.ownerId);
+        }
+        const entry = itemUploadRef.current.get(item.id);
+        if (entry && !entry.claimed) {
+          // Cleared before Run, like Remove: nothing will use what it sent.
+          discardPreUpload(entry);
+          itemUploadRef.current.delete(item.id);
+        }
+      }
+      setSelectedItems([]);
+      setPreviewItemId(null);
+      setItemUploadStatus({});
+      setItemUploadProgress({});
+      setViewOnlyUploadNotice(false);
+      selectionMessageRef.current = null;
+      setMessage("");
+      setIsDragOver(false);
+      setModelDropOpen(false);
+      setModelInfoOpen(false);
+      setDetailsBatchId(null);
+      setRenamingId(null);
+      setFocusedRunId(null);
+      setFreshWorkspace(true);
+      for (const input of [fileInputRef.current, dicomUploadInputRef.current, dicomFilesInputRef.current]) {
+        if (input) input.value = "";
+      }
+      setComposerFocusRequest((previous) => previous + 1);
+    } else if (typeof workspaceRunId === "string") {
+      setFreshWorkspace(false);
+      setFocusedRunId(workspaceRunId);
+    }
+    navigate(location.pathname + location.search + location.hash, { replace: true, state });
+    // discardPreUpload reads the account and refs only.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [location, navigate, selectedItems]);
+  useEffect(() => {
+    if (composerFocusRequest) focusComposer();
+  }, [composerFocusRequest, focusComposer]);
+
+  useEffect(() => {
+    const id = renameRefocusRef.current;
+    if (renamingId !== null || !id) return;
+    renameRefocusRef.current = null;
+    if (!keyboardFocusLost()) return;
+    Array.from(document.querySelectorAll<HTMLElement>("[data-rename-trigger]"))
+      .find((button) => button.dataset.renameTrigger === id)?.focus();
+  }, [renamingId]);
+  useEffect(() => {
+    const id = chipRefocusRef.current;
+    if (id === null) return;
+    chipRefocusRef.current = null;
+    if (!keyboardFocusLost()) return;
+    const next = id ? Array.from(document.querySelectorAll<HTMLElement>("[data-chip-remove]"))
+      .find((button) => button.dataset.chipRemove === id) : undefined;
+    (next ?? document.querySelector<HTMLElement>("[data-composer-focus]"))?.focus();
+  }, [selectedItems]);
+  useEffect(() => {
+    const target = runRefocusRef.current;
+    if (!target) return;
+    runRefocusRef.current = null;
+    if (!keyboardFocusLost()) return;
+    ((target === "run" ? document.getElementById("workspace-current-run") : null)
+      ?? document.querySelector<HTMLElement>("[data-composer-focus]"))?.focus();
+  }, [recentUploads]);
+
+  useEffect(() => {
+    const refresh = () => setRecentUploads(loadRecentUploads(user?.id ?? null));
+    refresh();
+    window.addEventListener(RECENT_UPLOADS_CHANGED, refresh);
+    return () => window.removeEventListener(RECENT_UPLOADS_CHANGED, refresh);
+  }, [user?.id]);
+
   // 512 KiB, not 256 KiB. Measured against the live backend (67 MB payload, loopback
   // so the client's own uplink isn't in the path, median of 3 runs): 256 KiB chunks
   // sustained ~2.6-12.7 MB/s and were wildly unstable (one run took 1707s), while
@@ -1012,37 +1996,65 @@ const UploadPage: React.FC = () => {
     model: string,
     uploadedName: string,
     foreground: boolean,
+    selection?: InferenceSelection,
+    isDicom = false,
   ) => {
+    if (!isUploadAccountCurrent(user?.id ?? null)) return;
+    if (loadRecentUploads(user?.id ?? null).find((upload) => upload.sessionId === sid)?.status !== "Processing") {
+      await deletePendingUpload(sid);
+      if (runCancelled(sid)) {
+        // Cancelled while its bytes were on their way (from another tab, or
+        // before this tab could stop them): no run will use the file now.
+        setPhase(sid);
+        discardServerUpload(sid);
+        if (foreground) clearRunMessage("Finalizing upload...");
+      }
+      return;
+    }
     // Reuse the upload's controller when there is one, so a Cancel pressed
     // during the upload still aborts this call.
     let controller = uploadAbortRef.current.get(sid);
     if (!controller) {
-      controller = new AbortController();
+      controller = createAccountUploadController(user?.id ?? null);
       uploadAbortRef.current.set(sid, controller);
     }
     try {
+      assertUploadAccount(user?.id ?? null, controller.signal);
       if (foreground) setMessage(`Starting ${model} inference...`);
       const inferFd = new FormData();
       inferFd.append("session_id", sid);
       inferFd.append("model_name", model);
       inferFd.append("uploaded_filename", uploadedName);
-      if (model === "LesionSegmenter") {
-        inferFd.append("lesion_target", lesionTarget);
+      appendPipelineFields(inferFd, selection);
+      setPhase(sid, "admitting");
+      const signal = controller.signal;
+      const { response: res, data, pending } = await requestInferenceAdmission(async () => {
+        assertUploadAccount(user?.id ?? null, signal);
+        const response = await fetch(`${API_BASE}/api/run-epai-inference`, {
+          method: "POST", body: inferFd, credentials: "include",
+          headers: { "X-Upload-Owner": user?.id ?? "" }, signal,
+        });
+        return { response, data: await parseApiResponse(response) };
+      }, signal);
+      assertUploadAccount(user?.id ?? null, controller.signal);
+      if (pending) {
+        // Its bytes and frozen choices are still resumable. The first request
+        // may yet create the job, so a later retry must reuse this session ID.
+        admissionRetriesRef.current.set(sid, { model, uploadedName, selection });
+        setPhase(sid, "admission-pending");
+        if (foreground) setMessage("");
+        return;
       }
-      const res = await fetch(`${API_BASE}/api/run-epai-inference`, {
-        method: "POST",
-        body: inferFd,
-        credentials: "include",
-        signal: controller.signal,
-      });
-      const data = await parseApiResponse(res);
       // 402 is the plan refusing, not a failure — the server's reason drives
       // the upgrade dialog. The scan goes to Cancelled rather than Failed:
       // nothing broke, it just never ran.
       if (res.status === 402 && data?.code === "plan_limit") {
+        admissionRetriesRef.current.delete(sid);
         await deletePendingUpload(sid);
+        // No job was made and nothing points at the file it uploaded any more.
+        discardServerUpload(sid);
         setPhase(sid);
-        setRecentUploads(updateRecentUploadStatus(sid, "Cancelled"));
+        setRecentUploads(updateRecentUploadStatus(sid, "Cancelled", user?.id ?? null));
         setUpgradeBlock({
           reason: data.reason, message: data.message, feature: data.feature,
           limit: data.limit, used: data.used, resetsAt: data.resets_at ?? null,
@@ -1051,36 +2063,129 @@ const UploadPage: React.FC = () => {
         if (foreground) setMessage("");
         return;
       }
-      if (!res.ok) throw new Error(data.error || "Failed to start inference");
+      // 401 is an expired or missing sign-in, not a failure of the scan itself
+      // (the page can still believe it is signed in when the cookie has
+      // lapsed). Like the 402: mark it Cancelled, say why, and open the sign-in
+      // popup instead of leaving a wordless Failed card.
+      if (res.status === 401) {
+        admissionRetriesRef.current.delete(sid);
+        await deletePendingUpload(sid);
+        // A run again gets a new session, so nothing points at this upload any
+        // more. Asking now meets the same 401; it is asked again once the person
+        // has signed in.
+        discardServerUpload(sid);
+        setPhase(sid);
+        setRecentUploads(updateRecentUploadStatus(sid, "Cancelled", user?.id ?? null));
+        setMessage("Your session expired before the run could start. Sign in and run the scan again.");
+        promptAuth();
+        return;
+      }
+      // Cancelled while the run request was being admitted: the server stopped
+      // it, so the run is Cancelled, not Failed (a Cancel from another tab gets
+      // here without this tab's request being aborted).
+      if (res.status === 409 && data?.code === "inference_cancelled") {
+        admissionRetriesRef.current.delete(sid);
+        await deletePendingUpload(sid);
+        discardServerUpload(sid);
+        setPhase(sid);
+        if (!runCancelled(sid)) setRecentUploads(updateRecentUploadStatus(sid, "Cancelled", user?.id ?? null));
+        else setRecentUploads(loadRecentUploads(user?.id ?? null));
+        if (foreground) clearRunMessage(`Starting ${model} inference...`);
+        return;
+      }
+      if (!res.ok) throw new RunRejectedError(res.status, typeof data?.error === "string" && data.error ? data.error : NO_SERVER_MESSAGE);
+      admissionRetriesRef.current.delete(sid);
+      assertUploadAccount(user?.id ?? null, controller.signal);
+      // Cancelled while the request was out, too late for this tab to abort it
+      // (a Cancel from another tab, say): the job exists now, and is stopped.
+      if (runCancelled(sid)) {
+        cancelServerJob(sid);
+        await deletePendingUpload(sid);
+        setPhase(sid);
+        if (foreground) clearRunMessage(`Starting ${model} inference...`);
+        return;
+      }
+      if (!pipelineAcknowledged(data.pipeline, model, selection)) {
+        // Guard a mixed-version deployment or resumed request against silently
+        // losing its optional steps. The old server may already have admitted it.
+        await fetch(`${API_BASE}/api/cancel-inference/${sid}`, { method: "POST", credentials: "include",
+          headers: { "X-Upload-Owner": user?.id ?? "" } }).catch(() => {});
+        assertUploadAccount(user?.id ?? null, controller.signal);
+        await deletePendingUpload(sid);
+        setPhase(sid);
+        setRecentUploads(updateRecentUploadStatus(sid, "Failed", user?.id ?? null));
+        setMessage("The server did not confirm the selected pipeline. Cancellation was requested; refresh before starting another run.");
+        return;
+      }
+      const stages = readPipelineStages(data.pipeline_stages);
+      if (stages) setRecentUploads(updateRecentUploadStages(sid, stages, user?.id ?? null));
 
       // Queued server-side now - nothing here is needed to finish the run, so
       // drop the resumable record.
       await deletePendingUpload(sid);
       refreshUsage(); // a scan was just spent; keep the settings counter honest
       setSessionId(sid);
-      setPhase(sid, "queued"); // server queues for the GPU; poll refines this
+      if (data.status === "completed") {
+        finishSession(sid);
+        if (foreground) setMessage("");
+        return;
+      }
+      // An idempotent replay may reconnect to an already-running job.
+      setPhase(sid, data.status === "running" ? "running" : "queued");
       // No status-line message here: the processing card below already shows
       // "Running..." for this session, so a raw-UUID line would just duplicate it.
       if (foreground) setMessage("");
       startInferencePolling(sid, model);
     } catch (err) {
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || runCancelled(sid)) {
+        // A Cancel aborted the request, which may have reached the server first.
+        if (runCancelled(sid)) cancelServerJob(sid);
+        if (foreground) clearRunMessage(`Starting ${model} inference...`);
+        return;
+      }
       console.error(err);
+      admissionRetriesRef.current.delete(sid);
       setPhase(sid);
       await deletePendingUpload(sid);
-      setRecentUploads(updateRecentUploadStatus(sid, "Failed"));
-      // The card already shows "Failed" — don't duplicate it in the status line.
-      if (foreground) setMessage("");
+      // Not resumable now, so the file it uploaded is nobody's. The server keeps
+      // it if a job was made after all (the reply may only have been lost).
+      discardServerUpload(sid);
+      // The run card and the status line say why it did not start: the server's own plain
+      // sentence for a bad file, or a fixed one for a server error or a lost connection.
+      setRecentUploads(updateRecentUploadStatus(sid, "Failed", user?.id ?? null, undefined, runRejectionReason(err, isDicom)));
+      // Name the file or folder picked (the server's own name for a converted DICOM series is not it).
+      const picked = loadRecentUploads(user?.id ?? null).find((upload) => upload.sessionId === sid)?.sourceName;
+      setMessage(runRejectionMessage(err, picked, isDicom));
     } finally {
+      controller.abort();
       if (uploadAbortRef.current.get(sid) === controller) {
         uploadAbortRef.current.delete(sid);
       }
     }
   };
 
-  // Uploads a single NIfTI file the moment it's selected, before Run is
-  // clicked and before a model is even chosen - just the bytes + finalize,
-  // no dispatchInference (there's no model yet to dispatch with). Reuses
+  const retryAdmission = async (sid: string) => {
+    const ownerId = user?.id ?? null;
+    if (!isUploadAccountCurrent(ownerId) || uploadAbortRef.current.has(sid)) return;
+    const release = holdSession(sid);
+    try {
+      const saved = admissionRetriesRef.current.get(sid);
+      if (saved) {
+        await dispatchInference(sid, saved.model, saved.uploadedName, false, saved.selection);
+        return;
+      }
+      const pending = (await loadPendingUploads()).find((p) => p.sessionId === sid);
+      if (!isUploadAccountCurrent(ownerId) || uploadAbortRef.current.has(sid)) return;
+      if (pending?.uploadedFilename) {
+        await dispatchInference(sid, pending.model, pending.uploadedFilename, false, pending.pipeline);
+      }
+    } finally {
+      release();
+    }
+  };
+
+  // Upload selected NIfTI bytes ahead of Run only when an inference model is
+  // selected. View-only selections never enter this path. Reuses
   // isUploading/message, the SAME state the foreground runUpload path
   // drives: only one upload is ever active at a time (both routes go
   // through uploadChainRef). Returns the uploaded filename, or null on
@@ -1089,8 +2194,9 @@ const UploadPage: React.FC = () => {
     sid: string,
     file: File,
     onProgress?: (pct: number) => void,
+    onFailure?: (notice: string) => void,
   ): Promise<string | null> => {
-    const controller = new AbortController();
+    const controller = createAccountUploadController(user?.id ?? null);
     uploadAbortRef.current.set(sid, controller);
     uploadRemainingRef.current.set(sid, file.size);
     // Not resumable (no IndexedDB record for a pre-upload) - closing the tab
@@ -1099,11 +2205,13 @@ const UploadPage: React.FC = () => {
     foregroundUploadSidRef.current = sid;
     setIsUploading(true);
     try {
+      assertUploadAccount(user?.id ?? null, controller.signal);
       const totalChunks = Math.ceil(file.size / CHUNK_SIZE);
       const CONCURRENCY = 6;
       let nextIndexToStart = 0;
       let completedChunks = 0;
       const uploadOneChunk = async (i: number) => {
+        assertUploadAccount(user?.id ?? null, controller.signal);
         const chunk = file.slice(
           i * CHUNK_SIZE,
           Math.min((i + 1) * CHUNK_SIZE, file.size),
@@ -1115,19 +2223,22 @@ const UploadPage: React.FC = () => {
         formData.append("file", chunk);
         const res = await postWithRetry(
           `${API_BASE}/api/upload-inference-chunk`,
-          { method: "POST", body: formData, credentials: "include", signal: controller.signal },
+          { method: "POST", body: formData, credentials: "include", headers: { "X-Upload-Owner": user?.id ?? "" }, signal: controller.signal },
         );
         if (res.status === 413)
-          throw new Error(
-            "Upload chunk too large for server/proxy limit (HTTP 413).",
-          );
+          throw new TooLargeError("The file is too large for the server to accept.");
+        if (res.status === 401) throw new SignedOutError();
         const data = await parseApiResponse(res);
-        if (!res.ok) throw new Error(data.error || "Chunk upload failed");
+        if (!res.ok) throw uploadReplyError(res, data, "Chunk upload failed");
         bytesSentRef.current += chunk.size;
-        uploadRemainingRef.current.set(
-          sid,
-          Math.max(0, (uploadRemainingRef.current.get(sid) ?? 0) - chunk.size),
-        );
+        // Not once this attempt has cleaned up: the entry would never go away
+        // and keep the "keep tab open" line on.
+        if (uploadRemainingRef.current.has(sid)) {
+          uploadRemainingRef.current.set(
+            sid,
+            Math.max(0, (uploadRemainingRef.current.get(sid) ?? 0) - chunk.size),
+          );
+        }
         completedChunks++;
         onProgress?.(Math.round((completedChunks / totalChunks) * 100));
       };
@@ -1138,13 +2249,21 @@ const UploadPage: React.FC = () => {
           await uploadOneChunk(i);
         }
       };
+      // The first response confirms ownership and chunk-count markers are fully
+      // written. Sending the first six requests together can race their creation.
+      if (totalChunks > 0) {
+        await uploadOneChunk(0);
+        nextIndexToStart = 1;
+      }
       await Promise.all(
-        Array.from({ length: Math.min(CONCURRENCY, totalChunks) }, worker),
+        Array.from({ length: Math.min(CONCURRENCY, totalChunks - nextIndexToStart) }, worker),
       );
 
+      assertUploadAccount(user?.id ?? null, controller.signal);
       const finalizeRes = await fetch(`${API_BASE}/api/finalize-upload`, {
         method: "POST",
         credentials: "include",
+        headers: { "X-Upload-Owner": user?.id ?? "" },
         signal: controller.signal,
         body: new URLSearchParams({
           session_id: sid,
@@ -1152,14 +2271,25 @@ const UploadPage: React.FC = () => {
           output_filename: file.name,
         }),
       });
+      if (finalizeRes.status === 401) throw new SignedOutError();
       const finalizeData = await parseApiResponse(finalizeRes);
-      if (!finalizeRes.ok) throw new Error(finalizeData.error);
+      if (!finalizeRes.ok) throw uploadReplyError(finalizeRes, finalizeData, "The upload could not be finished.");
       return finalizeData.uploaded_filename || file.name;
     } catch (err) {
       if (controller.signal.aborted) return null;
       console.error("Background upload failed:", err);
+      if (err instanceof SignedOutError) {
+        onFailure?.(UPLOAD_SESSION_EXPIRED_MESSAGE);
+        promptAuth();
+        return null;
+      }
+      // The file stays selected and Run uploads it afresh, so a retry really
+      // is one click away, except past the server's size or chunk limits.
+      const next = err instanceof TooLargeError || isUnusableFileReply(err) ? "" : " Press Run to try again.";
+      onFailure?.(`${file.name} could not be uploaded. ${uploadFailureReason(err)}${next}`);
       return null;
     } finally {
+      controller.abort(); // Release the account listener, including after route navigation.
       if (foregroundUploadSidRef.current === sid) {
         foregroundUploadSidRef.current = null;
         setIsUploading(false);
@@ -1175,57 +2305,93 @@ const UploadPage: React.FC = () => {
   // Idempotent - safe to call repeatedly for the same item (e.g. once from
   // selection and again from the selectedModel-changed effect).
   const preStartUpload = (item: SelectedItem) => {
-    if (item.kind !== "nifti") return; // DICOM still starts on Run
+    if (item.kind !== "nifti" || selectedModel === "None" || !selectedModel || modelLocked(selectedModel)) return;
     if (itemUploadRef.current.has(item.id)) return;
     const sid = crypto.randomUUID();
+    let cancelled = false;
     let resolveDone!: (name: string | null) => void;
-    const uploadDone = new Promise<string | null>((res) => {
-      resolveDone = res;
-    });
-    itemUploadRef.current.set(item.id, { sid, uploadDone });
+    const uploadDone = new Promise<string | null>((res) => { resolveDone = res; });
+    const entry = {
+      sid, uploadDone, started: false, claimed: false,
+      attempt: undefined as Promise<string | null> | undefined,
+      cancel: () => {
+        cancelled = true;
+        uploadAbortRef.current.get(sid)?.abort();
+        resolveDone(null);
+      },
+    };
+    itemUploadRef.current.set(item.id, entry);
     setItemUploadStatus((prev) => ({ ...prev, [item.id]: "uploading" }));
     setItemUploadProgress((prev) => ({ ...prev, [item.id]: 0 }));
     const file = item.file;
-    enqueueUpload(async () => {
-      const uploadedName = await preUploadOnly(sid, file, (pct) => {
-        setItemUploadProgress((prev) => ({ ...prev, [item.id]: pct }));
-      });
-      setItemUploadStatus((prev) => ({
-        ...prev,
-        [item.id]: uploadedName ? "done" : "failed",
+    // Queued under its session id, so a Cancel on the run Run hands it to takes
+    // it out of the line before it starts.
+    void enqueueUpload(async () => {
+      if (cancelled) { resolveDone(null); return; }
+      entry.started = true;
+      let failure: string | null = null;
+      entry.attempt = preUploadOnly(sid, file, (pct) => {
+        if (!cancelled) setItemUploadProgress((prev) => ({ ...prev, [item.id]: pct }));
+      }, (notice) => { failure = notice; });
+      const uploadedName = await entry.attempt;
+      if (failure !== null && !entry.claimed) {
+        // Run starts a new session for a failed pre-upload, so what this one
+        // sent is nobody's. Say why it failed while the file is still selected.
+        discardServerUpload(sid);
+        if (!cancelled) setSelectionMessage(failure);
+      }
+      if (!cancelled) setItemUploadStatus((prev) => ({
+        ...prev, [item.id]: uploadedName ? "done" : "failed",
       }));
-      resolveDone(uploadedName);
-    });
+      resolveDone(cancelled ? null : uploadedName);
+    }, entry.cancel, sid);
   };
 
-  // Start uploading every selected NIfTI file the instant it's selected -
-  // before a model is even picked. preStartUpload is idempotent per item id,
-  // so this can safely re-run on every render where any dependency changed;
-  // it only does real work the first time a given item appears. A file
-  // picked while model is still "None" uploads anyway: if the user then
-  // picks a real model, dispatchInference already has the bytes waiting and
-  // Run is instant. The rare case where they truly stay on "None" (view
-  // only, never run inference) just means the pre-upload was unused - cheap
-  // compared to the latency saved on every run that DOES follow.
-  //
-  // Mirrors handleRunEpaiInference's own plan-limit check: a selection that
-  // Run would refuse outright must not upload anything first - sending scan
-  // data for a run the plan won't allow wastes bandwidth and, on a medical
-  // imaging site, transmits patient data pointlessly. Skipping here just
-  // means nothing pre-uploads; Run's existing check still explains why and
-  // blocks the batch exactly as before.
+  // The daily scan allowance, when usage already says it is spent and the
+  // window has not reset. Null when there is room, or when usage is not loaded
+  // yet (the server's 402 at dispatch stays the fallback then).
+  // `requested` is how many files are about to run: a batch bigger than what
+  // is left would only have its first scans accepted, after every file had been
+  // sent, so it is blocked up front like a spent allowance is.
+  const dailyScansBlock = (requested = 1): UpgradeBlock | null => {
+    const scans = usage?.scans;
+    if (!scans || scans.limit == null || scans.used + requested <= scans.limit) return null;
+    if (!scans.resets_at || !(msUntil(scans.resets_at) > 0)) return null;
+    return {
+      reason: "daily_scans", limit: scans.limit, used: scans.used, resetsAt: scans.resets_at,
+      requested, plan: plan as PlanId,
+    };
+  };
+
+  // View-only is a strict no-transfer mode. Cancel uncommitted background work
+  // when it is selected; Run-claimed jobs are independent of the next selection.
   useEffect(() => {
-    // Guests never pre-upload. Every setSelectedItems writer already sits
-    // behind ensureAccount, but that is an invariant a refactor can break -
-    // the server now refuses unauthenticated uploads, so failing closed here
-    // just avoids a doomed request.
-    if (!isAuthenticated) return;
+    if (selectedModel === "None" || !selectedModel) {
+      let hadStarted = false;
+      const removed: string[] = [];
+      itemUploadRef.current.forEach((entry, id) => {
+        if (entry.claimed) return;
+        hadStarted ||= entry.started;
+        entry.cancel();
+        itemUploadRef.current.delete(id);
+        removed.push(id);
+      });
+      if (hadStarted) setViewOnlyUploadNotice(true);
+      if (removed.length) {
+        setItemUploadStatus((previous) => Object.fromEntries(Object.entries(previous).filter(([id]) => !removed.includes(id))));
+        setItemUploadProgress((previous) => Object.fromEntries(Object.entries(previous).filter(([id]) => !removed.includes(id))));
+      }
+      return;
+    }
+    if (!isAuthenticated || !isUploadAccountCurrent(user?.id ?? null) || modelLocked(selectedModel)) return;
     const slots = maxConcurrentScans(plan as PlanId);
     const running = recentUploads.filter((u) => u.status === "Processing").length;
     if (selectedItems.length + running > slots) return;
+    // Today's scans already spent: the server would 402 the run at dispatch.
+    if (dailyScansBlock(selectedItems.length)) return;
     selectedItems.forEach(preStartUpload);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isAuthenticated, selectedItems, plan, recentUploads]);
+  }, [isAuthenticated, user?.id, selectedModel, selectedItems, plan, recentUploads, usage]);
 
   // Uploads the file described by `p`, finalizes, then starts inference.
   // Resumable: the file lives in IndexedDB and the chunk cursor is persisted, so
@@ -1242,10 +2408,11 @@ const UploadPage: React.FC = () => {
       bdmapId: bid,
       totalChunks,
     } = p;
-    const controller = new AbortController();
+    const controller = createAccountUploadController(user?.id ?? null);
     uploadAbortRef.current.set(sid, controller);
     setPhase(sid, "uploading");
     try {
+      assertUploadAccount(user?.id ?? null, controller.signal);
       // A resumed upload can't trust its own cursor - the server may have swept
       // its chunks (24h TTL) or lost the staging disk. Ask what it still holds
       // and continue from there; if nothing survived this comes back 0 and the
@@ -1324,6 +2491,7 @@ const UploadPage: React.FC = () => {
       };
 
       const uploadOneChunk = async (i: number) => {
+        assertUploadAccount(user?.id ?? null, controller.signal);
         const chunk = file.slice(
           i * chunkSize,
           Math.min((i + 1) * chunkSize, file.size),
@@ -1343,15 +2511,15 @@ const UploadPage: React.FC = () => {
             method: "POST",
             body: formData,
             credentials: "include",
+            headers: { "X-Upload-Owner": user?.id ?? "" },
             signal: controller.signal,
           },
         );
         if (res.status === 413)
-          throw new Error(
-            "Upload chunk too large for server/proxy limit (HTTP 413).",
-          );
+          throw new TooLargeError("The file is too large for the server to accept.");
+        if (res.status === 401) throw new SignedOutError();
         const data = await parseApiResponse(res);
-        if (!res.ok) throw new Error(data.error || "Chunk upload failed");
+        if (!res.ok) throw uploadReplyError(res, data, "Chunk upload failed");
 
         completedIndices.add(i);
         bytesSentRef.current += chunk.size;
@@ -1369,9 +2537,15 @@ const UploadPage: React.FC = () => {
           await uploadOneChunk(i);
         }
       };
+      // A fresh or swept session must establish its owner and chunk count before
+      // parallel workers arrive. Resumed sessions with confirmed chunks have them.
+      if (startChunk === 0 && totalChunks > 0) {
+        await uploadOneChunk(0);
+        nextIndexToStart = 1;
+      }
       await Promise.all(
         Array.from(
-          { length: Math.min(CONCURRENCY, totalChunks - startChunk) },
+          { length: Math.min(CONCURRENCY, totalChunks - nextIndexToStart) },
           worker,
         ),
       );
@@ -1383,10 +2557,12 @@ const UploadPage: React.FC = () => {
         await setPendingNextChunk(sid, contiguousWatermark);
       }
 
+      assertUploadAccount(user?.id ?? null, controller.signal);
       if (foreground) setMessage("Finalizing upload...");
       const finalizeRes = await fetch(`${API_BASE}/api/finalize-upload`, {
         method: "POST",
         credentials: "include",
+        headers: { "X-Upload-Owner": user?.id ?? "" },
         signal: controller.signal,
         body: new URLSearchParams({
           session_id: sid,
@@ -1395,8 +2571,9 @@ const UploadPage: React.FC = () => {
           ...(bid ? { bdmap_id: bid } : {}),
         }),
       });
+      if (finalizeRes.status === 401) throw new SignedOutError();
       const finalizeData = await parseApiResponse(finalizeRes);
-      if (!finalizeRes.ok) throw new Error(finalizeData.error);
+      if (!finalizeRes.ok) throw uploadReplyError(finalizeRes, finalizeData, "The upload could not be finished.");
       const uploadedName = finalizeData.uploaded_filename || filename;
 
       // The bytes are on the server but no job exists yet. Keep the IDB record
@@ -1409,11 +2586,16 @@ const UploadPage: React.FC = () => {
         setIsUploading(false);
       }
 
-      await dispatchInference(sid, model, uploadedName, foreground);
+      await dispatchInference(sid, model, uploadedName, foreground, p.pipeline);
     } catch (err) {
       // A user cancel aborts our fetches - cancelRun already did the cleanup
-      // and set the card to Cancelled, so don't overwrite that with Failed.
-      if (controller.signal.aborted) return;
+      // and set the card to Cancelled, so don't overwrite that with Failed. A
+      // cancel this tab was not told of fails the upload from the server's
+      // side (its chunks are gone), and reads the same.
+      if (controller.signal.aborted || runCancelled(sid)) {
+        if (foreground) clearRunMessage("Finalizing upload...");
+        return;
+      }
       // A genuine failure (not a user cancel): with chunks now uploading in
       // parallel, other in-flight chunk requests would otherwise keep running
       // to completion for no reason after we've already given up on this
@@ -1425,11 +2607,27 @@ const UploadPage: React.FC = () => {
         foregroundUploadSidRef.current = null;
         setIsUploading(false);
       }
+      // A lapsed sign-in is not the file's fault: say so with the sign-in popup,
+      // as the run request does for a 401. The card is Cancelled, as after a
+      // Cancel, and nothing resumes a Cancelled card's copy.
+      if (err instanceof SignedOutError) {
+        await deletePendingUpload(sid);
+        setRecentUploads(updateRecentUploadStatus(sid, "Cancelled", user?.id ?? null));
+        setMessage(UPLOAD_SESSION_EXPIRED_MESSAGE);
+        promptAuth();
+        return;
+      }
       await deletePendingUpload(sid);
-      setRecentUploads(updateRecentUploadStatus(sid, "Failed"));
-      // The card already shows "Failed" — don't duplicate it in the status line.
-      if (foreground) setMessage("");
+      setRecentUploads(updateRecentUploadStatus(sid, "Failed", user?.id ?? null));
+      // The card only says "Failed", so the status line says why, for a resumed
+      // run as well as a foreground one.
+      setMessage(err instanceof TooLargeError
+        ? `${filename} could not be uploaded. ${err.message}`
+        : isUnusableFileReply(err)
+          ? `${filename} could not be uploaded. ${UNUSABLE_FILE_MESSAGE}`
+          : `${filename} could not be uploaded. ${uploadFailureReason(err)} Select the file again and press Run.`);
     } finally {
+      controller.abort();
       // Whatever happened, this file is no longer contributing bytes - drop it
       // so a cancel/failure can't leave its unsent bytes inflating the estimate.
       uploadRemainingRef.current.delete(sid);
@@ -1444,16 +2642,18 @@ const UploadPage: React.FC = () => {
   // flow as a NIfTI run. Not IndexedDB-resumable (a folder is many files); a reload
   // mid-upload marks the run Failed, consistent with the Active/Recent cards. Wired
   // into uploadAbortRef so the Active card's Cancel button aborts it cleanly.
-  const runDicomUpload = async (sid: string, files: File[], model: string) => {
-    const controller = new AbortController();
+  const runDicomUpload = async (sid: string, files: File[], model: string, selection: InferenceSelection) => {
+    const controller = createAccountUploadController(user?.id ?? null);
     uploadAbortRef.current.set(sid, controller);
     foregroundUploadSidRef.current = sid;
     uploadResumableRef.current = false; // no IDB copy for a DICOM folder
     setPhase(sid, "uploading");
     try {
+      assertUploadAccount(user?.id ?? null, controller.signal);
       setIsUploading(true);
 
       for (let i = 0; i < files.length; i++) {
+        assertUploadAccount(user?.id ?? null, controller.signal);
         const formData = new FormData();
         formData.append("session_id", sid);
         // A retry keeps the same server-side filename, so it replaces only the
@@ -1466,15 +2666,15 @@ const UploadPage: React.FC = () => {
         const res = await postWithRetry(`${API_BASE}/api/upload-dicom-slice`, {
           method: "POST",
           credentials: "include",
+          headers: { "X-Upload-Owner": user?.id ?? "" },
           body: formData,
           signal: controller.signal,
         });
         if (res.status === 413)
-          throw new Error(
-            "DICOM slice too large for server/proxy limit (HTTP 413).",
-          );
+          throw new TooLargeError("A slice in this folder is too large for the server to accept.");
+        if (res.status === 401) throw new SignedOutError();
         const data = await parseApiResponse(res);
-        if (!res.ok) throw new Error(data.error || "DICOM slice upload failed");
+        if (!res.ok) throw uploadReplyError(res, data, "DICOM slice upload failed");
         bytesSentRef.current += files[i].size;
         uploadRemainingRef.current.set(
           sid,
@@ -1482,34 +2682,52 @@ const UploadPage: React.FC = () => {
         );
       }
 
+      assertUploadAccount(user?.id ?? null, controller.signal);
       setMessage("Converting DICOM series to NIfTI...");
       const finalizeRes = await fetch(`${API_BASE}/api/finalize-dicom`, {
         method: "POST",
         credentials: "include",
+        headers: { "X-Upload-Owner": user?.id ?? "" },
         signal: controller.signal,
         body: new URLSearchParams({ session_id: sid }),
       });
+      if (finalizeRes.status === 401) throw new SignedOutError();
       const finalizeData = await parseApiResponse(finalizeRes);
       if (!finalizeRes.ok)
-        throw new Error(finalizeData.error || "DICOM conversion failed");
+        throw uploadReplyError(finalizeRes, finalizeData, "DICOM conversion failed");
       const uploadedName = finalizeData.uploaded_filename || "ct.nii.gz";
 
       foregroundUploadSidRef.current = null;
       setIsUploading(false);
 
-      await dispatchInference(sid, model, uploadedName, true);
+      // Conversion is complete. Preserve Run's choices across a reload before admission.
+      await savePendingUpload({ sessionId: sid, file: new Blob(), filename: uploadedName,
+        model, pipeline: selection, bdmapId: "", totalChunks: 0, nextChunk: 0, uploadedFilename: uploadedName });
+      await dispatchInference(sid, model, uploadedName, true, selection, true);
     } catch (err) {
       // A user cancel aborts our fetches - cancelRun already set the card to
       // Cancelled, so don't overwrite that with Failed.
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || runCancelled(sid)) {
+        clearRunMessage("Converting DICOM series to NIfTI...");
+        return;
+      }
       console.error(err);
       setPhase(sid);
       foregroundUploadSidRef.current = null;
       setIsUploading(false);
-      setRecentUploads(updateRecentUploadStatus(sid, "Failed"));
-      const reason = err instanceof Error ? err.message : "Unknown upload error";
-      setMessage(`DICOM upload failed: ${reason}`);
+      if (err instanceof SignedOutError) {
+        setRecentUploads(updateRecentUploadStatus(sid, "Cancelled", user?.id ?? null));
+        setMessage(UPLOAD_SESSION_EXPIRED_MESSAGE);
+        promptAuth();
+        return;
+      }
+      setRecentUploads(updateRecentUploadStatus(sid, "Failed", user?.id ?? null));
+      // The server's text is written for API clients; the page says why in
+      // plain words, and never to send a slice the server refuses as too large.
+      const next = err instanceof TooLargeError ? "" : " Select the folder again and press Run.";
+      setMessage(`DICOM upload failed. ${uploadFailureReason(err)}${next}`);
     } finally {
+      controller.abort();
       uploadRemainingRef.current.delete(sid);
       if (uploadAbortRef.current.get(sid) === controller) {
         uploadAbortRef.current.delete(sid);
@@ -1525,23 +2743,39 @@ const UploadPage: React.FC = () => {
   const startScanRun = async (
     item: SelectedItem,
     model: string,
+    selection: InferenceSelection,
     batch?: { batchId: string; batchLabel: string },
+    previews?: PipelinePreviewSelection,
   ) => {
+    if (!isUploadAccountCurrent(user?.id ?? null)) return;
+    if (item.kind === "sample" && item.sample.ownerId !== user?.id) return;
     // A NIfTI file already has a background upload in flight (or finished) if
     // one was started at selection time - reuse its session id and skip
     // straight to waiting on it instead of re-uploading from scratch.
-    const pre = item.kind === "nifti" ? itemUploadRef.current.get(item.id) : undefined;
-    const sid = pre?.sid ?? crypto.randomUUID();
+    let pre = item.kind === "nifti" ? itemUploadRef.current.get(item.id) : undefined;
+    if (pre && itemUploadStatus[item.id] === "failed") {
+      // A failed background transfer cannot be reused. Run retries from the
+      // still-local file with a new session instead of consuming its null result.
+      pre.cancel();
+      itemUploadRef.current.delete(item.id);
+      pre = undefined;
+    }
+    const sid = item.kind === "sample" ? item.sample.sessionId : pre?.sid ?? crypto.randomUUID();
+    // Held until this run's upload and run request are over, so a page mounted
+    // meanwhile (the user left /upload and came back) leaves it alone.
+    const release = holdSession(sid);
     const ts = Date.now();
+    setFocusedRunId(batch?.batchId ?? sid);
     // Keep the raw filename for reference, but name the scan meaningfully by
     // default (model + date); the user can rename it later.
-    const sourceName = (item.kind === "dicom" ? item.label : item.file.name) || undefined;
+    const sourceName = selectedItemName(item) || undefined;
     const label = friendlyScanName(model, ts);
     const fileSizeBytes =
       item.kind === "dicom"
         ? item.files.reduce((sum, f) => sum + f.size, 0)
-        : item.file.size;
+        : item.kind === "sample" ? item.sample.size : item.file.size;
     sessionFileSizeRef.current.set(sid, fileSizeBytes);
+    saveScanTiming(sid, { sizeBytes: fileSizeBytes });
 
     track("upload_start_inference");
     setRecentUploads(
@@ -1550,15 +2784,43 @@ const UploadPage: React.FC = () => {
         label,
         sourceName,
         model,
+        pipeline: selection,
+        ...previews,
         status: "Processing",
         timestamp: ts,
         isReconstruction: model === "OpenVAE",
         batchId: batch?.batchId,
         batchLabel: batch?.batchLabel,
-      }),
+      }, user?.id ?? null),
     );
 
+    if (item.kind === "sample") {
+      try {
+        // Claim the existing server copy before any await or unmount cleanup.
+        // The durable record resumes admission with its reference, never bytes.
+        stagedSamplesRef.current.delete(item.sample.sessionId);
+        setPhase(sid, "admitting");
+        await savePendingUpload({ sessionId: sid, file: new Blob(), filename: item.sample.filename,
+          model, pipeline: selection, bdmapId: item.sample.bdmapId, totalChunks: 0, nextChunk: 0,
+          uploadedFilename: item.sample.uploadedFilename });
+        if (!isUploadAccountCurrent(item.sample.ownerId)
+          || loadRecentUploads(item.sample.ownerId).find((upload) => upload.sessionId === sid)?.status !== "Processing") {
+          // A late IndexedDB write must not resurrect a cancelled or signed-out
+          // sample. No admission request has been sent at this point.
+          await deletePendingUpload(sid);
+          updateRecentUploadStatus(sid, "Cancelled", item.sample.ownerId);
+          void releaseStagedSample(sid, item.sample.ownerId);
+          return;
+        }
+        await dispatchInference(sid, model, item.sample.uploadedFilename, false, selection);
+        return;
+      } finally {
+        release();
+      }
+    }
+
     if (pre) {
+      pre.claimed = true;
       itemUploadRef.current.delete(item.id);
       setItemUploadStatus((prevStatus) => {
         if (!(item.id in prevStatus)) return prevStatus;
@@ -1571,15 +2833,49 @@ const UploadPage: React.FC = () => {
         return rest;
       });
       setPhase(sid, "uploading"); // harmless if the background upload already finished
-      (async () => {
+      const file = item.kind === "nifti" ? item.file : null;
+      void (async () => {
         const uploadedName = await pre.uploadDone;
-        if (!uploadedName) {
-          setPhase(sid);
-          setRecentUploads(updateRecentUploadStatus(sid, "Failed"));
+        if (!isUploadAccountCurrent(user?.id ?? null)) {
+          // Signed out (or another account signed in) while this waited, which
+          // stopped the transfer. Keep a resumable copy, as an upload cut short
+          // the same way keeps its own, so the account's next sign-in carries on
+          // with the run instead of failing a card that has nothing behind it.
+          if (file) await savePendingUpload(uploadedName
+            ? { sessionId: sid, file: new Blob(), filename: uploadedName, model, pipeline: selection,
+              bdmapId: "", totalChunks: 0, nextChunk: 0, uploadedFilename: uploadedName }
+            : { sessionId: sid, file, filename: file.name, model, pipeline: selection, bdmapId: "",
+              totalChunks: Math.ceil(file.size / CHUNK_SIZE), nextChunk: 0, chunkSize: CHUNK_SIZE });
           return;
         }
-        await dispatchInference(sid, model, uploadedName, false);
-      })();
+        if (!uploadedName) {
+          // Cancel aborts this same upload (same session id): that run is over,
+          // so it is neither retried nor relabelled Failed.
+          if (runCancelled(sid)) return;
+          // The background upload failed, but the file is still in hand: send it
+          // again through the resumable path under the same session instead of
+          // failing a run that was just asked for. runUpload says why if this
+          // fails too.
+          if (file) {
+            const retry: PendingUpload = { sessionId: sid, file, filename: file.name, model, pipeline: selection,
+              bdmapId: "", totalChunks: Math.ceil(file.size / CHUNK_SIZE), nextChunk: 0, chunkSize: CHUNK_SIZE };
+            const resumable = await savePendingUpload(retry);
+            uploadRemainingRef.current.set(sid, file.size);
+            setPhase(sid, "waiting");
+            await enqueueUpload(() => {
+              uploadResumableRef.current = resumable;
+              return runUpload(retry, true);
+            }, undefined, sid);
+            return;
+          }
+          setPhase(sid);
+          setRecentUploads(updateRecentUploadStatus(sid, "Failed", user?.id ?? null));
+          return;
+        }
+        await savePendingUpload({ sessionId: sid, file: new Blob(), filename: uploadedName,
+          model, pipeline: selection, bdmapId: "", totalChunks: 0, nextChunk: 0, uploadedFilename: uploadedName });
+        await dispatchInference(sid, model, uploadedName, false, selection);
+      })().finally(release);
       return;
     }
 
@@ -1594,7 +2890,7 @@ const UploadPage: React.FC = () => {
     if (item.kind === "dicom") {
       const bytes = item.files.reduce((sum, f) => sum + f.size, 0);
       uploadRemainingRef.current.set(sid, bytes);
-      enqueueUpload(() => runDicomUpload(sid, item.files, model));
+      void enqueueUpload(() => runDicomUpload(sid, item.files, model, selection), undefined, sid).then(release);
       return;
     }
 
@@ -1604,6 +2900,7 @@ const UploadPage: React.FC = () => {
       file,
       filename: file.name,
       model,
+      pipeline: selection,
       bdmapId: "",
       totalChunks: Math.ceil(file.size / CHUNK_SIZE),
       nextChunk: 0,
@@ -1611,24 +2908,29 @@ const UploadPage: React.FC = () => {
     };
     const resumable = await savePendingUpload(pending);
     uploadRemainingRef.current.set(sid, file.size);
-    enqueueUpload(() => {
+    void enqueueUpload(() => {
       // Set when this file actually starts, not when it was queued - otherwise
       // the last file in a batch would decide the unload warning for all of them.
       uploadResumableRef.current = resumable;
       return runUpload(pending, true);
-    });
+    }, undefined, sid).then(release);
   };
 
   const handleRunEpaiInference = async () => {
-    if (!ensureAccount()) return;
     const items = selectedItems;
     const first = items[0] ?? null;
 
     // "None" model = view only: open the scan in its full local viewer, nothing is
     // uploaded or run. DICOM opens the /dicom viewer, NIfTI the /local-nifti viewer.
     if (selectedModel === "None") {
-      if (!first) { alert("Select a scan to view first."); return; }
-      if (first.kind === "dicom") {
+      if (!first) { setSelectionMessage("Select a scan to view first."); return; }
+      // View opens one viewer: it used to open the first scan and say nothing
+      // about the others.
+      if (items.length > 1) { setSelectionMessage(VIEW_ONE_SCAN_MESSAGE); return; }
+      if (first.kind === "sample") {
+        if (!ensureAccount() || first.sample.ownerId !== user?.id) return;
+        navigate(`/case/${encodeURIComponent(itemToId({ case_id: first.sample.caseId }))}`);
+      } else if (first.kind === "dicom") {
         setLocalDicomFiles(first.files);
         navigate("/dicom");
       } else {
@@ -1638,8 +2940,17 @@ const UploadPage: React.FC = () => {
       return;
     }
 
+    if (!ensureAccount()) return;
     if (!first) {
-      alert("Select a file to upload first.");
+      setSelectionMessage("Select a file to upload first.");
+      return;
+    }
+
+    // Before anything uploads: the server would refuse a locked model with a
+    // 402 only after the whole CT had been sent.
+    if (modelLocked(selectedModel)) {
+      const opt = MODEL_OPTIONS.find((m) => m.id === selectedModel);
+      setUpgradeBlock({ reason: "model_locked", feature: opt?.label ?? selectedModel, plan: plan as PlanId });
       return;
     }
 
@@ -1650,13 +2961,32 @@ const UploadPage: React.FC = () => {
     const running = recentUploads.filter((u) => u.status === "Processing").length;
     if (items.length + running > slots) {
       setUpgradeBlock({
-        reason: "concurrent_scans", limit: slots, used: running, plan: plan as PlanId,
+        reason: "concurrent_scans", limit: slots, used: running, requested: items.length, plan: plan as PlanId,
       });
       return;
     }
 
+    // Same for a daily allowance already spent: say so before the CT is sent.
+    const spent = dailyScansBlock(items.length);
+    if (spent) { setUpgradeBlock(spent); return; }
+
     const model = selectedModel;
+    if (!openVaeUiPreview && pipeline.preprocessing && modelLocked(pipeline.preprocessing)) {
+      setUpgradeBlock({ reason: "model_locked", feature: pipeline.preprocessing, plan: plan as PlanId }); return;
+    }
+    if (!shapeKitUiPreview && pipeline.postprocessing && !canPostprocess(plan)) {
+      setUpgradeBlock({ reason: "postprocessing", feature: pipeline.postprocessing, plan: plan as PlanId }); return;
+    }
+    const previews: PipelinePreviewSelection = {
+      ...(openVaeUiPreview && pipeline.preprocessing === "OpenVAE" ? { preprocessingPreview: "OpenVAE" } : {}),
+      ...(shapeKitUiPreview && pipeline.postprocessing === "ShapeKit" ? { postprocessingPreview: "ShapeKit" } : {}),
+    };
+    const selection: InferenceSelection = { ...pipeline, preprocessing: openVaeUiPreview ? null : pipeline.preprocessing,
+      postprocessing: shapeKitUiPreview ? null : pipeline.postprocessing,
+      ...(model === "LesionSegmenter" ? { lesionTarget } : {}) };
     setInferenceCompleted(false);
+
+    setFreshWorkspace(false);
 
     // Multiple selected scans run together as one batch (shared id + label). A
     // single scan runs on its own with no batch metadata.
@@ -1674,26 +3004,55 @@ const UploadPage: React.FC = () => {
     // on the upload chain in selection order and is dispatched to the GPU queue
     // as soon as its own upload finishes.
     setSelectedItems([]);
+    clearSelectionMessage();
     for (const item of items) {
-      await startScanRun(item, model, batch);
+      await startScanRun(item, model, selection, batch, previews);
     }
   };
 
-  // Download one completed scan's result zip. Parameterised so it works from a
-  // completed card and from inside the batch-details modal.
-  const downloadResult = async (sid: string) => {
-    setMessage("Preparing download...");
+  const showDownloadMessage = (text: string) => {
+    setMessage(text);
+    setDownloadMessage(text);
+  };
+
+  // A shared lock also prevents a batch and an individual download competing
+  // for browser memory. Ref assignment closes the gap before React rerenders.
+  const runDownload = async (task: (signal: AbortSignal) => Promise<void>) => {
+    if (downloadAbortRef.current || !ensureAccount()) return;
+    const controller = new AbortController();
+    downloadAbortRef.current = controller;
+    setDownloadBusy(true);
+    showDownloadMessage("Preparing download...");
+    const timeout = window.setTimeout(() => controller.abort(), 180_000);
     try {
+      await task(controller.signal);
+    } catch (err) {
+      showDownloadMessage(controller.signal.aborted
+        ? "Download interrupted. Please retry or download each scan individually."
+        : "Download failed: " + (err instanceof Error ? err.message : "Please retry."));
+      // The sign-in lapsed while the page still showed it: offer it again.
+      if (err instanceof SignedOutError) promptAuth();
+    } finally {
+      window.clearTimeout(timeout);
+      if (downloadAbortRef.current === controller) downloadAbortRef.current = null;
+      setDownloadBusy(false);
+    }
+  };
+
+  // Download one completed scan's result zip from a card or batch details.
+  const downloadResult = (sid: string) => runDownload(async (signal) => {
       const statusRes = await fetch(`${API_BASE}/api/inference-status/${sid}`, {
         credentials: "include",
+        signal,
       });
+      if (statusRes.status === 401) throw new SignedOutError(SIGN_IN_TO_DOWNLOAD);
       const statusData = await parseApiResponse(statusRes);
       if (!statusRes.ok)
         throw new Error(
           statusData.error || statusData.status || "Status check failed",
         );
       if (statusData.status !== "completed") {
-        setMessage(
+        showDownloadMessage(
           `Status: ${statusData.status || "unknown"}. Please wait until completed.`,
         );
         return;
@@ -1702,62 +3061,47 @@ const UploadPage: React.FC = () => {
 
       const resultRes = await fetch(`${API_BASE}/api/get_result/${sid}`, {
         credentials: "include",
+        signal,
       });
-      if (!resultRes.ok) {
+      if (resultRes.status === 401) throw new SignedOutError(SIGN_IN_TO_DOWNLOAD);
+      if (resultRes.status !== 200) {
         const maybeJson = await parseApiResponse(resultRes);
         throw new Error(maybeJson?.error || "Failed to download result zip");
       }
       const blob = await resultRes.blob();
-      const objectUrl = window.URL.createObjectURL(blob);
-      const link = document.createElement("a");
-      link.href = objectUrl;
-      link.download = `epai_output_${sid}.zip`;
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-      window.URL.revokeObjectURL(objectUrl);
-      setMessage(
-        "Download started: zip includes combined_labels.nii.gz and output.csv",
+      signal.throwIfAborted();
+      startBlobDownload(blob, `bodymaps_results_${sid}.zip`);
+      showDownloadMessage(
+        "Download started: result archive includes the files produced by this run.",
       );
-    } catch (err) {
-      console.error(err);
-      setMessage("Download failed: " + (err as Error).message);
-    }
-  };
+  });
 
-  // Download a whole batch as one archive. In this mock there's no server-side
-  // bundling endpoint yet, so it surfaces intent; wire to a real batch-zip
-  // endpoint when the backend supports it.
-  const downloadBatch = (uploads: RecentUpload[]) => {
-    const completed = uploads.filter(u => u.status === "Completed");
-    if (completed.length === 0) { setMessage("No completed scans to download yet."); return; }
-    setMessage(`Downloading ${completed.length} scan${completed.length === 1 ? "" : "s"} as a batch…`);
-  };
+  // Every selected completed scan must be retrieved before any ZIP is offered.
+  const downloadBatch = (uploads: RecentUpload[]) => runDownload(async (signal) => {
+    const { blob, count } = await createBatchArchive(uploads, {
+      apiBase: API_BASE,
+      signal,
+      onProgress: (done, total) => showDownloadMessage(`Preparing batch: ${done} of ${total} completed results received.`),
+    });
+    startBlobDownload(blob, `bodymaps_batch_results_${new Date().toISOString().slice(0, 10)}.zip`);
+    showDownloadMessage(`Download started: ${count} completed scan${count === 1 ? "" : "s"}, with one result ZIP per scan.`);
+  });
 
   const handleRunEpaiOnReconstruction = async () => {
+    if (!ensureAccount() || !isUploadAccountCurrent(user?.id ?? null)) return;
     if (!sessionId) {
-      alert("No completed reconstruction session to run ePAI on.");
+      setMessage("No completed reconstruction session to run ePAI on.");
       return;
     }
     const newSessionId = crypto.randomUUID();
     setInferenceCompleted(false);
     setMessage("Starting ePAI inference on reconstructed CT...");
 
-    const formData = new FormData();
-    formData.append("session_id", newSessionId);
-    formData.append("model_name", "ePAI");
-    formData.append("source_reconstruction_session_id", sessionId);
-
     try {
-      const res = await fetch(`${API_BASE}/api/run-epai-inference`, {
-        method: "POST",
-        body: formData,
+      const data = await requestReconstructionInference({
+        apiBase: API_BASE, ownerId: user?.id ?? null, sessionId: newSessionId,
+        sourceSessionId: sessionId, parseResponse: parseApiResponse,
       });
-      const data = await parseApiResponse(res);
-      if (!res.ok)
-        throw new Error(
-          data.error || "Failed to start ePAI inference on reconstruction",
-        );
 
       const sid = data.session_id || newSessionId;
       setSessionId(sid);
@@ -1771,14 +3115,15 @@ const UploadPage: React.FC = () => {
             model: "ePAI",
             status: "Processing",
             timestamp: Date.now(),
-          }),
+          }, user?.id ?? null),
         );
         startInferencePolling(sid, "ePAI");
       }
     } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") return;
       console.error(err);
       setMessage(
-        "Failed to start ePAI on reconstruction: " + (err as Error).message,
+        `ePAI couldn't be started on the reconstruction. ${serverFailureReason(err, "The server couldn't start it.")} Try again.`,
       );
     }
   };
@@ -1789,10 +3134,10 @@ const UploadPage: React.FC = () => {
   // there's at least one NIfTI item (a DICOM-only or empty selection has
   // nothing to have finished, so it stays neutral rather than reading as a
   // false "done").
-  const niftiItems = selectedItems.filter((i) => i.kind === "nifti");
+  const niftiItems = selectedItems.filter((i) => i.kind === "nifti" || i.kind === "sample");
   const allUploadsDone =
     niftiItems.length > 0 &&
-    niftiItems.every((i) => itemUploadStatus[i.id] === "done");
+    niftiItems.every((i) => i.kind === "sample" || itemUploadStatus[i.id] === "done");
 
   // Hoisted above the JSX (rather than computed further down where these were
   // originally rendered) so the dropzone can show in-flight runs itself once
@@ -1822,10 +3167,12 @@ const UploadPage: React.FC = () => {
   // batch members included (the last one to finish wins) - so this only
   // counts as "a single scan just finished" when that session isn't part of
   // a batch, letting the batch branch above take it instead.
+  // The flags are loose and outlive the scan they were set for (a later run's
+  // dispatch sets sessionId without clearing inferenceCompleted), so the card
+  // also needs that scan itself to be Completed, not failed or cancelled.
+  const completedUpload = recentUploads.find((upload) => upload.sessionId === sessionId);
   const singleCompletedVisible =
-    inferenceCompleted &&
-    !!sessionId &&
-    !recentUploads.find((u) => u.sessionId === sessionId)?.batchId;
+    inferenceCompleted && completedUpload?.status === "Completed" && !completedUpload.batchId;
 
   // Completed Uploads (below) lists everything finished-and-unviewed - EXCEPT
   // whatever the drop zone itself is currently showing as just-completed, so
@@ -1841,190 +3188,162 @@ const UploadPage: React.FC = () => {
   );
 
   // ── A single in-flight scan (not part of a batch) ──
-  const ProcessingCard = ({ u }: { u: RecentUpload }) => {
-    const phase = sessionPhases[u.sessionId];
-    const queuePos = queuePositions[u.sessionId];
-    const phaseLabel =
-      phase === "waiting" ? "Waiting to upload…" :
-      phase === "uploading" ? "Uploading…" :
-      phase === "queued" ? (queuePos ? `#${queuePos} in queue` : "Queued for GPU") :
-      "Running…";
-    return (
-      <div style={{
-        background: "#f5f5f5", border: "1px solid rgba(0, 45, 114, 0.14)", borderRadius: "12px",
-        padding: "16px 20px", display: "flex", flexDirection: "column", gap: "12px",
-      }}>
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-          <div style={{ display: "flex", alignItems: "center", gap: "16px" }}>
-            <div style={{
-              width: "36px", height: "36px", borderRadius: "8px", flexShrink: 0,
-              background: "rgba(0, 45, 114, 0.04)", border: "1px solid rgba(0, 45, 114, 0.12)",
-              display: "flex", alignItems: "center", justifyContent: "center",
-            }}>{/* A static pulsing dot per scan instead of a spinning wheel:
-                 multiple in-flight scans shouldn't each spin. The single
-                 spinner lives in the batch ProcessingSummaryBar. */}
-              <span className="animate-pulse" style={{ width: 8, height: 8, borderRadius: "50%", background: "#002d72", display: "block" }} />
-            </div>
-            <div>
-              <div style={{ fontFamily: "'Space Grotesk', sans-serif", fontSize: "14px", fontWeight: 600, color: "#111111" }}>{u.label}</div>
-              <div style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: "11px", color: "#6a6a6a", marginTop: "2px" }}>
-                {u.model ? `${u.model} · ` : ""}{formatRelativeTime(u.timestamp)}
-                <span className={`proc-close-note${closeInfo.active ? "" : " proc-close-note--ready"}`}>
-                  {" "}· {closeNote}
-                </span>
-              </div>
-            </div>
-          </div>
-          <div style={{ display: "flex", alignItems: "center", gap: "12px" }}>
-            <span style={{ fontFamily: "'Space Grotesk', sans-serif", fontSize: "12px", fontWeight: 500, color: phase === "queued" ? "#6a6a6a" : "#002d72" }}>{phaseLabel}</span>
-            <button className="active-cancel-btn" onClick={() => cancelRun(u)}>Cancel</button>
-          </div>
-        </div>
-        {/* No real percent-complete exists for inference (nnU-Net doesn't
-            report progress mid-run), so instead of an indeterminate sweep
-            that told the user nothing, this shows how long the run has
-            left based on how this model's runs typically take. Only shown
-            once actually running: during "queued" there's no dispatch-time
-            signal to build an estimate from. */}
-        {phase === "running" && (
-          <div style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: "11px", color: "#6a6a6a" }}>
-            {estimateRemaining(
-              u.model || "",
-              runningStartedAtRef.current.get(u.sessionId) ?? Date.now(),
-              sessionFileSizeRef.current.get(u.sessionId),
-              durationEstimates[u.sessionId],
-            )}
-          </div>
-        )}
-      </div>
-    );
-  };
+  const renderProcessingCard = (u: RecentUpload) => <WorkspaceRunCard
+    key={u.sessionId} upload={u} phase={sessionPhases[u.sessionId]} queuePosition={queuePositions[u.sessionId]}
+    closeNote={sessionPhases[u.sessionId] === "admission-pending" ? "The server has your upload. Retry start here to reconnect without uploading again." : closeNote}
+    estimate={sessionPhases[u.sessionId] === "running" && etaInputs[u.sessionId] && !u.pipeline?.preprocessing && !u.pipeline?.postprocessing ? estimateRemaining(
+      u.model || "", etaInputs[u.sessionId].startedAt,
+      etaInputs[u.sessionId].sizeBytes, durationEstimates[u.sessionId],
+    ) : undefined}
+    actions={<>{sessionPhases[u.sessionId] === "admission-pending" && <button type="button" onClick={() => void retryAdmission(u.sessionId)}>Retry start</button>}
+      <button type="button" className="active-cancel-btn" onClick={() => cancelRun(u)}>Cancel</button></>}
+  />;
 
-  const inFlightCards = inFlight.length > 0 && (
-    <div className="dropzone-inflight" onClick={(e) => e.stopPropagation()} style={{ display: "flex", flexDirection: "column", gap: "8px", width: "100%" }}>
-      {inFlight.map(g => {
-        if (g.kind === "single") return <ProcessingCard key={g.upload.sessionId} u={g.upload} />;
-        const running = g.uploads.filter(u => u.status === "Processing");
-        const done = g.uploads.filter(u => u.status === "Completed").length;
-        const phases = running.map(u => sessionPhases[u.sessionId]);
-        const statusLabel =
-          phases.some(p => p === undefined || p === "running") ? "Running…" :
-          phases.some(p => p === "queued") ? "Queued for GPU" : "Uploading…";
-        return (
-          <ProcessingSummaryBar key={g.batchId} title={g.label} running={running.length}
-            done={done} statusLabel={statusLabel}
-            closeNote={closeNote} closeReady={!closeInfo.active}
-            onViewDetails={() => { track("upload_open_batch_details"); setDetailsBatchId(g.batchId); }}
-            onCancelAll={() => running.forEach(u => cancelRun(u))} />
-        );
-      })}
-    </div>
-  );
-
-  // ── A single scan's finished state, shown in the SAME drop-zone slot that
-  // showed its progress (and its file chip before that) - not a separate
-  // panel appearing elsewhere on the page. ──
-  const singleCompletedCard = singleCompletedVisible && (
-    <div
-      className="result-section dropzone-completed"
-      onClick={(e) => e.stopPropagation()}
-    >
-      <div className="result-title" role="status">
-        <span className="result-title-icon" aria-hidden="true">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-            <path d="M20 6 9 17l-5-5" />
-          </svg>
-        </span>
-        <span>Inference Complete</span>
-      </div>
-      <div className="result-btns">
-        {selectedModel === "OpenVAE" ? (
-          <>
-            <button
-              className="result-btn"
-              onClick={() => {
-                setRecentUploads(markRecentUploadViewed(sessionId));
-                navigate(`/reconstruction/${sessionId}`);
-              }}
-            >
-              View Reconstruction
-            </button>
-            <button className="result-btn" onClick={handleRunEpaiOnReconstruction}>
-              Run ePAI on Result
-            </button>
-            <button className="result-btn" onClick={() => downloadResult(sessionId)}>
-              Download
-            </button>
-          </>
-        ) : (
-          <>
-            <button
-              className="result-btn result-btn-primary"
-              onClick={() => {
-                setRecentUploads(markRecentUploadViewed(sessionId));
-                navigate(`/session/${sessionId}`);
-              }}
-            >
-              View Visualization
-            </button>
-            <button className="result-btn" onClick={() => downloadResult(sessionId)}>
-              Download Results
-            </button>
-          </>
-        )}
-      </div>
-    </div>
-  );
+  const singleCompletedCard = singleCompletedVisible && completedUpload && <WorkspaceRunCard
+    key={completedUpload.sessionId} upload={completedUpload}
+    actions={<>
+      <button type="button" onClick={() => {
+        setRecentUploads(markRecentUploadViewed(sessionId));
+        navigate(`/${completedUpload.isReconstruction ? "reconstruction" : "session"}/${encodeURIComponent(sessionId)}`);
+      }}>{completedUpload.isReconstruction ? "View Reconstruction" : "View Visualization"}</button>
+      {completedUpload.isReconstruction && <button type="button" onClick={handleRunEpaiOnReconstruction}>Run ePAI on Result</button>}
+      <button type="button" disabled={downloadBusy} onClick={() => downloadResult(sessionId)}>Download Results</button>
+    </>}
+  />;
 
   // ── A batch's finished state, same idea: the ProcessingSummaryBar that
   // showed its progress just relabels itself instead of being replaced by
   // something else. No Cancel button (nothing left to cancel); View details
   // also releases the slot, so the box returns to normal once it's been seen. ──
-  const batchCompletedCard = activeBatchCompleted && (
-    <div className="dropzone-completed" onClick={(e) => e.stopPropagation()} style={{ width: "100%" }}>
-      <ProcessingSummaryBar
-        title={activeBatchCompleted.label}
-        running={0}
-        done={activeBatchCompleted.uploads.filter((u) => u.status === "Completed").length}
-        statusLabel={
-          activeBatchCompleted.uploads.every((u) => u.status === "Completed")
-            ? "Inference complete"
-            : `Completed - ${activeBatchCompleted.uploads.filter((u) => u.status === "Failed" || u.status === "Cancelled").length} failed`
-        }
-        onViewDetails={() => {
-          track("upload_open_batch_details");
-          setDetailsBatchId(activeBatchCompleted.batchId);
-          trackedBatchIdRef.current = null;
-        }}
-      />
-    </div>
-  );
+  const groupId = (group: UploadGroup) => group.kind === "single" ? group.upload.sessionId : group.batchId;
+  const visibleIds = new Set([...inFlight.map(groupId), ...finished.map(groupId),
+    ...(singleCompletedVisible ? [sessionId] : []), ...(activeBatchCompleted ? [activeBatchCompleted.batchId] : [])]);
+  const workspaceGroups = groups.filter((group) => visibleIds.has(groupId(group)));
+  const focusedIndex = Math.max(0, workspaceGroups.findIndex((group) => groupId(group) === focusedRunId));
+  const focusedGroup = freshWorkspace ? undefined : workspaceGroups[focusedIndex];
+  const currentModelInfo = MODEL_OPTIONS.find((model) => model.id === selectedModel) ?? MODEL_OPTIONS[0];
+  const openSession = (upload: RecentUpload) => {
+    if (upload.status !== "Completed") return;
+    setRecentUploads(markRecentUploadViewed(upload.sessionId));
+    navigate(`/${upload.isReconstruction ? "reconstruction" : "session"}/${encodeURIComponent(upload.sessionId)}`);
+  };
+  const renderWorkspaceGroup = (group: UploadGroup) => {
+    if (group.kind === "single") {
+      const upload = group.upload;
+      if (upload.status === "Processing") return renderProcessingCard(upload);
+      if (singleCompletedVisible && upload.sessionId === sessionId) return singleCompletedCard;
+      return <WorkspaceRunCard key={upload.sessionId} upload={upload} actions={<>
+        {upload.status === "Completed" && <><button type="button" onClick={() => openSession(upload)}>View</button>
+          <button type="button" disabled={downloadBusy} onClick={() => downloadResult(upload.sessionId)}>Download</button></>}
+        {renamingId === upload.sessionId ? <input autoFocus aria-label="Run name" value={renameValue}
+          onChange={(event) => setRenameValue(event.target.value)} onBlur={commitRename}
+          onKeyDown={(event) => {
+            // The Enter that confirms an input method's candidate is not the end of the edit.
+            if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+            if (event.key !== "Enter" && event.key !== "Escape") return;
+            event.preventDefault();
+            renameRefocusRef.current = upload.sessionId;
+            if (event.key === "Enter") commitRename(); else setRenamingId(null);
+          }} />
+          : <button type="button" data-rename-trigger={upload.sessionId} onClick={() => startRename(upload)}>Rename</button>}
+        <button type="button" onClick={(event) => {
+          if (event.detail === 0) runRefocusRef.current = "run";
+          setRecentUploads(removeRecentUpload(upload.sessionId));
+        }}>Remove</button>
+      </>} />;
+    }
+    const running = group.uploads.filter((upload) => upload.status === "Processing");
+    const phases = running.map((upload) => sessionPhases[upload.sessionId]);
+    const done = group.uploads.filter((upload) => upload.status === "Completed").length;
+    const pendingStarts = running.filter((upload) => sessionPhases[upload.sessionId] === "admission-pending");
+    const statusLabel = running.length
+      ? phases.some((phase) => phase === "running" || phase === undefined) ? "Running…"
+        : phases.some((phase) => phase === "queued") ? "Queued for GPU"
+        : phases.some((phase) => phase === "admission-pending") ? "Waiting for server confirmation"
+        : phases.some((phase) => phase === "admitting") ? "Starting runs…" : "Uploading…"
+      : done === group.uploads.length ? activeBatchCompleted?.batchId === group.batchId ? "Inference complete" : "Batch complete" : "Finished with issues";
+    return <div className="workspace-batch-status">
+      <ProcessingSummaryBar title={group.label} running={running.length} done={done} statusLabel={statusLabel}
+        failed={group.uploads.filter((upload) => upload.status === "Failed").length}
+        cancelled={group.uploads.filter((upload) => upload.status === "Cancelled").length}
+        closeNote={running.length ? closeNote : undefined} closeReady={!closeInfo.active}
+        onViewDetails={() => { track("upload_open_batch_details"); setDetailsBatchId(group.batchId); trackedBatchIdRef.current = null; }}
+        onCancelAll={running.length ? (event?: React.MouseEvent) => {
+          if (event?.detail === 0) runRefocusRef.current = "composer";
+          running.forEach((upload) => cancelRun(upload, { quiet: true }));
+          // Each Cancel would say "Cancelled <its scan>" and the last one would
+          // win: say it once for the whole batch instead.
+          setMessage(running.length === 1 ? `Cancelled ${running[0].label}` : `Cancelled ${running.length} scans`);
+        } : undefined} />
+      <div className="workspace-batch-actions">
+        {pendingStarts.length > 0 && <button type="button" onClick={() => pendingStarts.forEach((upload) => void retryAdmission(upload.sessionId))}>Retry pending starts</button>}
+        {!running.length && <><button type="button" disabled={downloadBusy || !done} onClick={() => downloadBatch(group.uploads)}>Download completed</button>
+          <button type="button" onClick={(event) => {
+            if (event.detail === 0) runRefocusRef.current = "run";
+            let next = recentUploads; group.uploads.forEach((upload) => { next = removeRecentUpload(upload.sessionId); }); setRecentUploads(next);
+          }}>Remove batch</button></>}
+      </div>
+    </div>;
+  };
+
+  const filePickerActions = <div className="workspace-file-actions">
+    <button type="button" className="dropzone-btn workspace-picker-action" aria-label="Select NIfTI file" data-composer-focus
+      onClick={(event) => { event.stopPropagation(); fileInputRef.current?.click(); }}>
+      <span className="workspace-picker-icon" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" /><path d="M14 3v5h5" /></svg></span>
+      Upload NIfTI
+    </button>
+    <button type="button" className="dropzone-btn workspace-picker-action" aria-label="Select DICOM"
+      title="Choose a DICOM folder when supported, otherwise choose the DICOM slice files."
+      onClick={(event) => { event.stopPropagation(); void chooseDicomFiles(); }}>
+      <span className="workspace-picker-icon" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round"><path d="M12 3 3 7.5l9 4.5 9-4.5z" /><path d="M3 12l9 4.5 9-4.5" /><path d="M3 16.5 12 21l9-4.5" /></svg></span>
+      Upload DICOM
+    </button>
+    <button type="button" className="dropzone-btn workspace-picker-action workspace-sample" title="Load sample case 31 into the workspace"
+      disabled={sampleLoading} aria-busy={sampleLoading} onClick={(event) => { event.stopPropagation(); void loadSample(); }}>
+      <span className="workspace-picker-icon" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round"><path d="M9 3h6M10 3v6l-5.2 9.1A2 2 0 0 0 6.5 21h11a2 2 0 0 0 1.7-2.9L14 9V3" /><path d="M7.5 15h9" /></svg></span>
+      Sample case
+    </button>
+  </div>;
 
   return (
-    <div className="upload-page-wrapper">
-      {/* Ambient glow */}
-      <div className="ambient-orbs">
-        <div className="orb orb-1" />
-        <div className="orb orb-2" />
-      </div>
-
-      <Header />
+    <div className={`upload-page-wrapper workspace-page${focusedGroup ? " has-runs" : ""}${previewItem ? " has-scan-preview" : ""}`}>
+      <WorkspaceIntro collapsed={!!focusedGroup} />
+      {/* The intro and its h1 are hidden from screen readers while a run is showing;
+          the page still needs a top-level heading then. */}
+      {focusedGroup && <h1 className="sr-only">Workspace</h1>}
+      {/* Says how a batch this tab ran ended, once it stops running: its bar only
+          changes its wording, which a screen reader does not announce. Always
+          mounted so the change is heard. */}
+      <span className="sr-only" aria-live="polite" aria-atomic="true">
+        {activeBatchCompleted ? batchAnnouncement(activeBatchCompleted.label, activeBatchCompleted.uploads) : ""}
+      </span>
 
       <div className="upload-main">
-        <div className="upload-card">
+        {focusedGroup && <section className="workspace-run-thread" aria-label="Current runs">
+          <div className="workspace-run-navigation">
+            <label htmlFor="workspace-current-run">Current run</label>
+            <select id="workspace-current-run" value={groupId(focusedGroup)} onChange={(event) => setFocusedRunId(event.target.value)}>
+              {workspaceGroups.map((group) => <option key={groupId(group)} value={groupId(group)}>{group.kind === "single" ? group.upload.label : group.label}</option>)}
+            </select>
+            <span>{focusedIndex + 1} of {workspaceGroups.length}</span>
+            <button type="button" aria-label="Previous run" disabled={focusedIndex === 0} onClick={() => setFocusedRunId(groupId(workspaceGroups[focusedIndex - 1]))}>←</button>
+            <button type="button" aria-label="Next run" disabled={focusedIndex === workspaceGroups.length - 1} onClick={() => setFocusedRunId(groupId(workspaceGroups[focusedIndex + 1]))}>→</button>
+            <button type="button" onClick={() => navigate("/account/history")}>History</button>
+          </div>
+          {renderWorkspaceGroup(focusedGroup)}
+        </section>}
+        {focusedGroup && <div className="workspace-new-run-label">Start another run</div>}
+        <div className="upload-card" data-tour="composer" id="scan-composer">
           {/* ── Drop zone ── */}
           <div
-            className={`dropzone${isDragOver ? " drag-over" : ""}${allUploadsDone ? " dropzone--all-done" : ""}`}
-            onClick={() => {
-              // While a run is in-flight, or just finished and still showing
-              // its result here, this box is showing status, not the picker -
-              // a stray click on the card's own padding shouldn't pop the
-              // file dialog.
-              if (
-                selectedItems.length === 0 &&
-                (inFlight.length > 0 || singleCompletedVisible || activeBatchCompleted)
-              ) return;
-              if (ensureAccount()) fileInputRef.current?.click();
+            className={`dropzone${selectedItems.length ? " has-selected-files" : ""}${isDragOver ? " drag-over" : ""}${allUploadsDone ? " dropzone--all-done" : ""}`}
+            data-tour="scan-input"
+            onClick={(event) => {
+              // The hidden pickers live inside this box, so a programmatic
+              // input.click() (Upload DICOM) bubbles up here. Ignore it, or
+              // the NIfTI chooser opens over the DICOM one.
+              if ((event.target as HTMLElement).tagName === "INPUT") return;
+              fileInputRef.current?.click();
             }}
             onDrop={handleDrop}
             onDragOver={handleDragOver}
@@ -2068,19 +3387,7 @@ const UploadPage: React.FC = () => {
               style={{ display: "none" }}
               onChange={handleDicomInferenceSelect}
             />
-            {selectedItems.length === 0 && inFlight.length > 0 ? (
-              // A run is already going - this box stays the single place to
-              // watch it instead of reverting to the empty picker while a
-              // separate card appears elsewhere on the page.
-              inFlightCards
-            ) : selectedItems.length === 0 && singleCompletedVisible ? (
-              // The run that WAS showing progress in this box just finished -
-              // it keeps the same slot rather than the box going empty while a
-              // result panel pops up elsewhere.
-              singleCompletedCard
-            ) : selectedItems.length === 0 && activeBatchCompleted ? (
-              batchCompletedCard
-            ) : selectedItems.length === 0 ? (
+            {selectedItems.length === 0 ? (
               <>
                 <svg
                   className="dropzone-icon"
@@ -2095,7 +3402,7 @@ const UploadPage: React.FC = () => {
                   <polyline points="17 8 12 3 7 8" />
                   <line x1="12" y1="3" x2="12" y2="15" />
                 </svg>
-                <div className="dropzone-text">Click or drag to upload</div>
+                <div className="dropzone-text">Drop a medical scan here</div>
               </>
             ) : (
               // ── Selected items: NIfTI files + DICOM series, each individually
@@ -2109,12 +3416,11 @@ const UploadPage: React.FC = () => {
                 onClick={(e) => e.stopPropagation()}
               >
                 {selectedItems.map((item) => {
-                  const name =
-                    item.kind === "dicom" ? item.label : item.file.name;
+                  const name = selectedItemName(item);
                   const subtext =
                     item.kind === "dicom"
                       ? `DICOM series · ${item.files.length} slice${item.files.length === 1 ? "" : "s"}`
-                      : `NIfTI · ${formatBytes(item.file.size)}`;
+                      : item.kind === "sample" ? `NIfTI · Sample case · ${formatBytes(item.sample.size)}` : `NIfTI · ${formatBytes(item.file.size)}`;
                   const isOpen = previewItemId === item.id;
                   const uploadStatus =
                     item.kind === "nifti" ? itemUploadStatus[item.id] : undefined;
@@ -2125,49 +3431,44 @@ const UploadPage: React.FC = () => {
                       className={`file-chip${isOpen ? " file-chip--active" : ""}${uploadStatus ? ` file-chip--${uploadStatus}` : ""}`}
                     >
                       <div className="file-chip-row">
-                        <span className="file-chip-icon" aria-hidden="true">
-                          {uploadStatus === "uploading" ? (
-                            <span className="file-chip-spinner" />
-                          ) : uploadStatus === "done" ? (
-                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-                              <path d="M20 6L9 17l-5-5" />
-                            </svg>
-                          ) : (
-                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                              <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-                              <polyline points="14 2 14 8 20 8" />
-                            </svg>
-                          )}
-                        </span>
-                        <span className="file-chip-text">
-                          <span className="file-chip-name">{name}</span>
-                          <span className="file-chip-sub">
-                            {subtext}
-                            {uploadStatus === "uploading" && ` · uploading ${uploadPct}%`}
-                            {uploadStatus === "done" && " · ready"}
-                            {uploadStatus === "failed" && " · upload failed"}
-                          </span>
-                        </span>
-                        <button
-                          className="file-chip-preview"
-                          onClick={() =>
-                            setPreviewItemId((prev) =>
-                              prev === item.id ? null : item.id,
-                            )
-                          }
-                        >
-                          {isOpen ? "Hide" : "Preview"}
+                        <button type="button" className="file-chip-preview"
+                          aria-label={`${isOpen ? "Hide preview for" : "Preview"} ${name}`}
+                          aria-pressed={isOpen} title={isOpen ? "Hide scan preview" : "Preview scan"}
+                          onClick={() => setPreviewItemId((previous) => previous === item.id ? null : item.id)}>
+                          <SelectedScanThumbnail sample={item.kind === "sample" ? item.sample : undefined} />
+                          <span className="file-chip-preview-caption" aria-hidden="true">{isOpen ? "Hide" : "Preview"}</span>
                         </button>
-                        <button
+                        <span className="file-chip-text">
+                          <span className="file-chip-name" title={name}>{name}</span>
+                          <span className="file-chip-sub" title={subtext}>{subtext}</span>
+                        </span>
+                        <span className={`file-chip-status${uploadStatus === "uploading" ? " is-uploading" : uploadStatus === "failed" ? " is-failed" : ""}`} role="status"
+                          title={item.kind === "sample" ? "Sample ready on the server. Inference starts when you select Run."
+                            : uploadStatus === "failed" ? "Upload failed. Select Run to retry. Local preview is still available."
+                            : uploadStatus === "done" ? "Uploaded to the server. Inference starts when you select Run."
+                            : uploadStatus === "uploading" ? "Transferring the selected scan to the server. Inference has not started."
+                            : "Selected in this browser. Inference has not started."}>
+                          {uploadStatus !== "uploading" && <span className="file-chip-status-dot" aria-hidden="true" />}
+                          {item.kind === "sample" ? "On server" : uploadStatus === "uploading" ? `Uploading ${uploadPct}%` : uploadStatus === "failed" ? "Upload failed" : uploadStatus === "done" ? "Uploaded" : "Ready"}
+                        </span>
+                        <button type="button"
                           className="file-chip-remove"
-                          onClick={() => removeItem(item.id)}
+                          data-chip-remove={item.id}
+                          onClick={(event) => {
+                            if (event.detail === 0) {
+                              const at = selectedItems.findIndex((other) => other.id === item.id);
+                              chipRefocusRef.current = (selectedItems[at + 1] ?? selectedItems[at - 1])?.id ?? "";
+                            }
+                            removeItem(item.id);
+                          }}
                           aria-label={`Remove ${name}`}
                         >
-                          ×
+                          Remove
                         </button>
                       </div>
                       {uploadStatus === "uploading" && (
-                        <div className="file-chip-progress-track">
+                        <div className="file-chip-progress-track" role="progressbar" aria-label={`Uploading ${name}`}
+                          aria-valuemin={0} aria-valuemax={100} aria-valuenow={uploadPct}>
                           <div
                             className="file-chip-progress-fill"
                             style={{ width: `${uploadPct}%` }}
@@ -2179,49 +3480,37 @@ const UploadPage: React.FC = () => {
                 })}
               </div>
             )}
-            <div style={{ display: "flex", gap: "8px", marginTop: "10px" }}>
-              <button
-                type="button"
-                className="dropzone-btn"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  if (ensureAccount()) fileInputRef.current?.click();
-                }}
-              >
-                Select NIfTI file
-              </button>
-              <button
-                type="button"
-                className="dropzone-btn"
-                title="Choose a DICOM folder when supported, otherwise choose the DICOM slice files."
-                onClick={(e) => {
-                  e.stopPropagation();
-                  void chooseDicomFiles();
-                }}
-              >
-                Select DICOM
-              </button>
-            </div>
+            {selectedModel === "None" && viewOnlyUploadNotice && (
+              <p className="workspace-format-note" role="status">
+                View only has stopped pending uploads. Uploading had already started while an AI model was selected, so some scan data may already be on the server. Switching modes cannot undo that transfer.
+              </p>
+            )}
+            {selectedItems.length ? <details className="workspace-add-scans" onClick={(event) => event.stopPropagation()}>
+              <summary data-composer-focus>Add scans</summary>
+              {filePickerActions}
+            </details> : filePickerActions}
           </div>
 
-          {/* ── Pre-inference preview: inspect the selected scan before running a model ── */}
-          {previewItem && !isUploading && (
+          {/* ── Pre-inference preview: inspect the selected scan before running a model.
+              Not held back while a transfer is sending: Preview would flip to Hide
+              and show nothing for the minutes a large CT takes. ── */}
+          {previewItem && (
             <>
               <div className="ct-preview-label">
                 Preview ·{" "}
-                {previewItem.kind === "dicom"
-                  ? previewItem.label
-                  : previewItem.file.name}
+                {selectedItemName(previewItem)}
               </div>
               <Suspense
                 fallback={
-                  <div className="ct-preview ct-preview--msg">
+                  <div className="ct-preview ct-preview--msg" role="status">
                     Loading preview…
                   </div>
                 }
               >
                 {previewItem.kind === "dicom" ? (
                   <DicomPreview files={previewItem.files} />
+                ) : previewItem.kind === "sample" ? (
+                  <SamplePreview key={previewItem.id} sample={previewItem.sample} />
                 ) : (
                   <CtPreview file={previewItem.file} />
                 )}
@@ -2230,112 +3519,34 @@ const UploadPage: React.FC = () => {
           )}
 
           {/* ── Pipeline row ── */}
-          <div className="pipeline-row">
+          <div className="pipeline-row" data-tour="pipeline">
             {/* Step 1: Preprocessing */}
-            <div className="pipeline-step">
-              <div className="pipeline-step-header">
-                <div className="pipeline-badge">1</div>
-                <span className="pipeline-label">Preprocessing</span>
-                <span className="pipeline-optional">optional</span>
-              </div>
-              <div className="model-dropdown" ref={preDropRef}>
-                <button
-                  className={`model-dropdown-btn${preValue ? " has-value" : ""}${preDropOpen ? " open" : ""}`}
-                  onClick={() => setPreDropOpen((o) => !o)}
-                  type="button"
-                >
-                  <span>{preValue || "None (skip)"}</span>
-                  <svg
-                    className={`model-dropdown-chevron${preDropOpen ? " rotated" : ""}`}
-                    width="10"
-                    height="6"
-                    viewBox="0 0 10 6"
-                    fill="none"
-                  >
-                    <path
-                      d="M1 1l4 4 4-4"
-                      stroke="currentColor"
-                      strokeWidth="1.5"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                    />
-                  </svg>
-                </button>
-                {preDropOpen && (
-                  <div className="model-dropdown-menu">
-                    {[
-                      {
-                        id: "",
-                        label: "None (skip)",
-                        desc: "Upload and segment as-is",
-                      },
-                      {
-                        id: "OpenVAE",
-                        label: "OpenVAE",
-                        desc: "Enhance the scan quality before segmenting",
-                      },
-                    ].map((opt) => (
-                      <div
-                        key={opt.id}
-                        className={`model-dropdown-item${preValue === opt.id ? " selected" : ""}`}
-                        onClick={() => {
-                          setPreValue(opt.id);
-                          setPreDropOpen(false);
-                        }}
-                      >
-                        <div className="model-dropdown-item-content">
-                          <span className="model-dropdown-item-name">
-                            {opt.label}
-                          </span>
-                          <span className="model-dropdown-item-desc">
-                            {opt.desc}
-                          </span>
-                        </div>
-                        <div className="model-dropdown-item-side">
-                          {preValue === opt.id && (
-                            <svg
-                              width="12"
-                              height="12"
-                              viewBox="0 0 12 12"
-                              fill="none"
-                              className="model-dropdown-check"
-                            >
-                              <path
-                                d="M2 6l3 3 5-5"
-                                stroke="currentColor"
-                                strokeWidth="1.5"
-                                strokeLinecap="round"
-                                strokeLinejoin="round"
-                              />
-                            </svg>
-                          )}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-            </div>
+            <PipelineStepSelector stage="preprocessing" value={pipeline.preprocessing} signedOut={!isAuthenticated}
+              option={preprocessingOption} model={selectedModel} locked={!openVaeUiPreview && modelLocked("OpenVAE")} previewOnly={openVaeUiPreview}
+              onChange={(value) => setPipeline((current) => ({ ...current, preprocessing: value as PipelineSelection["preprocessing"] }))}
+              onLocked={() => setUpgradeBlock({ reason: "model_locked", feature: "OpenVAE", plan: plan as PlanId })} />
 
             <div className="pipeline-arrow">→</div>
 
             {/* Step 2: Model */}
-            <div className="pipeline-step">
+            <div className="pipeline-step" data-tour="model">
               <div className="pipeline-step-header">
-                <div className="pipeline-badge">2</div>
+                <div className="pipeline-badge" aria-hidden="true">2</div>
                 <span className="pipeline-label">Model</span>
               </div>
               <div className="model-dropdown" ref={modelDropRef}>
                 <button
                   className={`model-dropdown-btn${selectedModel && selectedModel !== "None" ? " has-value" : ""}${modelDropOpen ? " open" : ""}`}
                   onClick={() => setModelDropOpen((o) => !o)}
+                  aria-expanded={modelDropOpen}
+                  aria-controls={modelDropOpen ? "segmentation-options" : undefined}
                   type="button"
                 >
                   <span>
                     {selectedModel === "None"
                       ? "None (view scan)"
                       : selectedModel === "LesionSegmenter"
-                        ? `LesionSegmenter — ${
+                        ? `LesionSegmenter: ${
                             LESION_OPTIONS.find((l) => l.id === lesionTarget)
                               ?.label ?? "Pancreatic lesion"
                           }`
@@ -2359,7 +3570,7 @@ const UploadPage: React.FC = () => {
                   </svg>
                 </button>
                 {modelDropOpen && (
-                  <div className="model-dropdown-menu">
+                  <div className="model-dropdown-menu" id="segmentation-options">
                     {MODEL_OPTIONS.map((m) => {
                       // Locked models stay visible with an "Upgrade" pill rather
                       // than being hidden — you can't want what you can't see,
@@ -2369,19 +3580,24 @@ const UploadPage: React.FC = () => {
                       return (
                       <div
                         key={m.id}
+                        role="button"
+                        tabIndex={0}
+                        aria-current={!locked && selectedModel === m.id ? "true" : undefined}
+                        onKeyDown={hasSubmenu ? focusLesionChoice : activateOption}
                         className={`model-dropdown-item${selectedModel === m.id ? " selected" : ""}${locked ? " locked" : ""}${hasSubmenu ? " has-submenu" : ""}`}
                         onClick={() => {
                           if (locked) {
-                            setModelDropOpen(false);
+                            setModelDropOpen(false); modelDropRef.current?.querySelector<HTMLButtonElement>("button")?.focus();
                             setUpgradeBlock({
                               reason: "model_locked", feature: m.label, plan: plan as PlanId,
                             });
                             return;
                           }
+                          if (hasSubmenu) return;
                           track("upload_select_model");
                           modelTouchedRef.current = true;
                           setSelectedModel(m.id as typeof selectedModel);
-                          setModelDropOpen(false);
+                          setModelDropOpen(false); modelDropRef.current?.querySelector<HTMLButtonElement>("button")?.focus();
                         }}
                       >
                         <div className="model-dropdown-item-content">
@@ -2447,6 +3663,8 @@ const UploadPage: React.FC = () => {
                               <div
                                 key={l.id}
                                 role="menuitemradio"
+                                tabIndex={0}
+                                onKeyDown={activateOption}
                                 aria-checked={isChecked}
                                 className={`model-submenu-item${isChecked ? " selected" : ""}`}
                                 onClick={(e) => {
@@ -2454,7 +3672,7 @@ const UploadPage: React.FC = () => {
                                   modelTouchedRef.current = true;
                                   setSelectedModel("LesionSegmenter");
                                   setLesionTarget(l.id);
-                                  setModelDropOpen(false);
+                                  setModelDropOpen(false); modelDropRef.current?.querySelector<HTMLButtonElement>("button")?.focus();
                                 }}
                               >
                                 <span className="model-submenu-check">
@@ -2491,6 +3709,8 @@ const UploadPage: React.FC = () => {
                         <button
                           type="button"
                           className="model-dropdown-access__toggle"
+                          aria-expanded={couponOpen}
+                          aria-controls={couponOpen ? "admin-access-coupon-form" : undefined}
                           onClick={() => {
                             setCouponOpen((open) => !open);
                             setCouponError(null);
@@ -2499,10 +3719,17 @@ const UploadPage: React.FC = () => {
                           Have an admin access coupon?
                         </button>
                         {couponOpen && (
-                          <form className="model-dropdown-access__form" onSubmit={submitAdminCoupon}>
+                          <form
+                            id="admin-access-coupon-form"
+                            className="model-dropdown-access__form"
+                            onSubmit={submitAdminCoupon}
+                            onPointerDown={() => { couponByPointerRef.current = true; }}
+                            onKeyDown={() => { couponByPointerRef.current = false; }}
+                          >
                             <label htmlFor="admin-access-coupon">Access coupon</label>
                             <div className="model-dropdown-access__row">
                               <input
+                                ref={couponInputRef}
                                 id="admin-access-coupon"
                                 type="password"
                                 value={couponValue}
@@ -2529,106 +3756,17 @@ const UploadPage: React.FC = () => {
             <div className="pipeline-arrow">→</div>
 
             {/* Step 3: Postprocessing */}
-            <div className="pipeline-step">
-              <div className="pipeline-step-header">
-                <div className="pipeline-badge">3</div>
-                <span className="pipeline-label">Postprocessing</span>
-                <span className="pipeline-optional">optional</span>
-              </div>
-              <div className="model-dropdown" ref={postDropRef}>
-                <button
-                  className={`model-dropdown-btn${postValue ? " has-value" : ""}${postDropOpen ? " open" : ""}`}
-                  onClick={() => setPostDropOpen((o) => !o)}
-                  type="button"
-                >
-                  <span>{postValue || "None (skip)"}</span>
-                  <svg
-                    className={`model-dropdown-chevron${postDropOpen ? " rotated" : ""}`}
-                    width="10"
-                    height="6"
-                    viewBox="0 0 10 6"
-                    fill="none"
-                  >
-                    <path
-                      d="M1 1l4 4 4-4"
-                      stroke="currentColor"
-                      strokeWidth="1.5"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                    />
-                  </svg>
-                </button>
-                {postDropOpen && (
-                  <div className="model-dropdown-menu">
-                    {[
-                      {
-                        id: "",
-                        label: "None (skip)",
-                        desc: "Use results as-is",
-                      },
-                      {
-                        id: "ShapeKit",
-                        label: "ShapeKit",
-                        desc: "Clean up and smooth organ outlines",
-                      },
-                    ].map((opt) => {
-                      const locked =
-                        opt.id !== "" && isAuthenticated && !canPostprocess(plan);
-                      return (
-                      <div
-                        key={opt.id}
-                        className={`model-dropdown-item${postValue === opt.id ? " selected" : ""}${locked ? " locked" : ""}`}
-                        onClick={() => {
-                          if (locked) {
-                            setPostDropOpen(false);
-                            setUpgradeBlock({
-                              reason: "postprocessing", feature: opt.label, plan: plan as PlanId,
-                            });
-                            return;
-                          }
-                          track("upload_select_postprocessing");
-                          setPostValue(opt.id);
-                          setPostDropOpen(false);
-                        }}
-                      >
-                        <div className="model-dropdown-item-content">
-                          <span className="model-dropdown-item-name">
-                            {opt.label}
-                          </span>
-                          <span className="model-dropdown-item-desc">
-                            {opt.desc}
-                          </span>
-                        </div>
-                        <div className="model-dropdown-item-side">
-                          {locked && <span className="model-dropdown-lock">Donate</span>}
-                          {!locked && postValue === opt.id && (
-                            <svg
-                              width="12"
-                              height="12"
-                              viewBox="0 0 12 12"
-                              fill="none"
-                              className="model-dropdown-check"
-                            >
-                              <path
-                                d="M2 6l3 3 5-5"
-                                stroke="currentColor"
-                                strokeWidth="1.5"
-                                strokeLinecap="round"
-                                strokeLinejoin="round"
-                              />
-                            </svg>
-                          )}
-                        </div>
-                      </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-            </div>
+            <PipelineStepSelector stage="postprocessing" value={pipeline.postprocessing} signedOut={!isAuthenticated}
+              option={postprocessingOption} model={selectedModel} locked={!shapeKitUiPreview && !canPostprocess(plan)} previewOnly={shapeKitUiPreview}
+              onChange={(value) => {
+                if (value) track("upload_select_postprocessing");
+                setPipeline((current) => ({ ...current, postprocessing: value as PipelineSelection["postprocessing"] }));
+              }}
+              onLocked={() => setUpgradeBlock({ reason: "postprocessing", feature: "ShapeKit", plan: plan as PlanId })} />
 
             <button
               className="run-btn"
+              data-tour="run"
               onClick={handleRunEpaiInference}
               // Not gated on isUploading: that flag now also covers background
               // pre-uploads (started the moment a file is selected, before Run
@@ -2649,12 +3787,22 @@ const UploadPage: React.FC = () => {
               when it briefly appeared. The Active card below still reflects
               "Uploading…" phase for anyone who clicks Run while it's in flight. */}
 
-          {/* ── Status messages (errors / transient feedback only) ── */}
-          {message && <div className="status-msg">{message}</div>}
+          {/* ── Status messages (errors / transient feedback only) ──
+              The live region stays in the page and only its content comes and
+              goes, so screen readers announce each new message. */}
+          <div role="status" aria-live="polite">{message && <div className="status-msg">{message}</div>}</div>
+          <div className="workspace-selected-model" aria-live="polite">
+            <div className="workspace-model-symbol" aria-hidden="true">✧</div>
+            <div><strong>{selectedModel === "None" ? "View only" : selectedModel || "Choose a model"}</strong>
+              <p>{MODEL_OPTIONS.find((model) => model.id === selectedModel)?.desc || "Select a model to see its capabilities."}</p>
+              {selectedModel === "LesionSegmenter" && <small>Primary result: {LESION_OPTIONS.find((lesion) => lesion.id === lesionTarget)?.label}</small>}
+            </div>
+            <button ref={modelInfoButton} type="button" className="workspace-additional-info" aria-haspopup="dialog" aria-expanded={modelInfoOpen} onClick={() => setModelInfoOpen(true)}>Additional info <span aria-hidden="true">⌃</span></button>
+          </div>
         </div>
 
-        {/* ── Sign-in prompt (signed-out only) ── */}
-        {!isAuthenticated && (
+        {/* ── Sign-in prompt (signed-out only, not while the session is still being checked) ── */}
+        {!isAuthenticated && !authLoading && (
           <div className="upload-account-banner">
             <span>
               <button type="button" className="upload-account-link" onClick={() => promptAuth()}>
@@ -2665,353 +3813,18 @@ const UploadPage: React.FC = () => {
           </div>
         )}
 
-        {/* ── Processing + Completed, grouped by batch ──
-            Scans run together (multi-select) render as one batch bar; lone scans
-            render as their own card. In-flight groups show above; finished ones
-            drop into Completed Uploads, batches staying grouped. */}
-        {(() => {
-          // groups/inFlight/finished/older/closeNote are computed above (near
-          // the top of render) so the dropzone can show the in-flight card
-          // itself; reused here rather than recomputed.
-          const canView = (u: RecentUpload) => u.status !== "Failed" && u.status !== "Cancelled";
-          const openSession = (u: RecentUpload) => {
-            if (!canView(u)) return;
-            if (!u.viewed) setRecentUploads(markRecentUploadViewed(u.sessionId));
-            navigate(`/${u.isReconstruction ? "reconstruction" : "session"}/${u.sessionId}`);
-          };
-          const removeBatch = (uploads: RecentUpload[]) => {
-            let next = recentUploads;
-            uploads.forEach(u => { next = removeRecentUpload(u.sessionId); });
-            setRecentUploads(next);
-          };
+        {older.length > 0 && <button type="button" className="upload-history-link" onClick={() => navigate("/account/history")}>{older.length} {older.length === 1 ? "run" : "runs"} in History →</button>}
 
-          const SectionLabel = ({ children }: { children: React.ReactNode }) => (
-            <div style={{
-              fontFamily: "'Space Grotesk', sans-serif", fontSize: "11px", fontWeight: 600,
-              letterSpacing: "0.12em", textTransform: "uppercase", color: "#8f8f8f",
-              marginBottom: "16px", paddingLeft: "4px",
-            }}>{children}</div>
-          );
-
-          const RemoveBtn = ({ onClick }: { onClick: (e: React.MouseEvent) => void }) => (
-            <button onClick={onClick} title="Remove" style={{
-              background: "transparent", border: "none", padding: "4px", cursor: "pointer",
-              color: "rgba(0,0,0,0.2)", lineHeight: 0, borderRadius: "4px", transition: "color 0.15s",
-            }}
-              onMouseEnter={e => (e.currentTarget.style.color = "#ef4444")}
-              onMouseLeave={e => (e.currentTarget.style.color = "rgba(0,0,0,0.2)")}>
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                <polyline points="3 6 5 6 21 6" />
-                <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
-                <path d="M10 11v6M14 11v6" />
-                <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2" />
-              </svg>
-            </button>
-          );
-
-          // One shared icon container so single + batch entries line up identically.
-          const iconBox = {
-            width: "40px", height: "40px", borderRadius: "8px", flexShrink: 0,
-            background: "rgba(0,0,0,0.06)", border: "1px solid rgba(0,0,0,0.12)",
-            display: "flex", alignItems: "center", justifyContent: "center",
-          } as const;
-
-          const FileIcon = () => (
-            <div style={iconBox}>
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#111111" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-                <polyline points="14 2 14 8 20 8" /><line x1="16" y1="13" x2="8" y2="13" />
-                <line x1="16" y1="17" x2="8" y2="17" /><polyline points="10 9 9 9 8 9" />
-              </svg>
-            </div>
-          );
-
-          // Batch: stacked-layers glyph in the identical container (no ✓ — misleading
-          // when a batch has 0 completed).
-          const BatchIcon = () => (
-            <div style={iconBox}>
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#111111" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                <polygon points="12 2 2 7 12 12 22 7 12 2" />
-                <polyline points="2 17 12 22 22 17" /><polyline points="2 12 12 17 22 12" />
-              </svg>
-            </div>
-          );
-
-          // Shared card wrapper — identical padding/min-height for single + batch.
-          const cardWrap = {
-            background: "#f5f5f5", border: "1px solid rgba(0,0,0,0.06)", borderRadius: "12px",
-            padding: "14px 20px", minHeight: "72px", boxSizing: "border-box",
-            display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px",
-          } as const;
-
-          const smallBtn = {
-            background: "transparent", border: "1px solid rgba(0,0,0,0.1)", borderRadius: "6px",
-            padding: "6px 12px", color: "#111111", fontFamily: "'Space Grotesk', sans-serif",
-            fontSize: "11px", cursor: "pointer",
-          } as const;
-
-          // ProcessingCard is hoisted above (near the top of render) since the
-          // dropzone now needs it too.
-
-          // ── A finished individual scan: status, View, Download, remove ──
-          const CompletedCard = ({ u }: { u: RecentUpload }) => (
-            <div onClick={() => openSession(u)} style={{ ...cardWrap, cursor: canView(u) ? "pointer" : "default" }}>
-              <div style={{ display: "flex", alignItems: "center", gap: "16px", minWidth: 0 }}>
-                <FileIcon />
-                <div style={{ minWidth: 0 }}>
-                  {renamingId === u.sessionId ? (
-                    <input
-                      autoFocus
-                      value={renameValue}
-                      onClick={(e) => e.stopPropagation()}
-                      onChange={(e) => setRenameValue(e.target.value)}
-                      onBlur={commitRename}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter") commitRename();
-                        else if (e.key === "Escape") setRenamingId(null);
-                      }}
-                      style={{ fontFamily: "'Space Grotesk', sans-serif", fontSize: "14px", fontWeight: 600, color: "#111111", border: "1px solid rgba(0, 45, 114, 0.3)", borderRadius: "6px", padding: "2px 6px", width: "100%", maxWidth: "260px" }}
-                    />
-                  ) : (
-                    // Click the name itself to rename it - no separate pencil
-                    // icon needed (matches how Claude's own chat titles work).
-                    // Underline-on-hover is the only affordance that this text
-                    // is interactive; the tooltip keeps surfacing the original
-                    // filename once it's been renamed away from it.
-                    <span
-                      title={u.sourceName || "Click to rename"}
-                      onClick={(e) => { e.stopPropagation(); startRename(u); }}
-                      className="upload-rename-trigger"
-                      style={{ fontFamily: "'Space Grotesk', sans-serif", fontSize: "14px", fontWeight: 600, color: "#111111", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", display: "block", cursor: "text", maxWidth: "260px" }}
-                    >
-                      {u.label}
-                    </span>
-                  )}
-                  <div style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: "11px", color: "#6a6a6a", marginTop: "2px" }}>
-                    {u.model ? `${u.model} · ` : ""}{formatRelativeTime(u.timestamp)}
-                  </div>
-                </div>
-              </div>
-              <div style={{ display: "flex", alignItems: "center", gap: "12px", flexShrink: 0 }}>
-                <span style={{ fontFamily: "'Space Grotesk', sans-serif", fontSize: "12px", fontWeight: 500, color: recentStatusColor(u.status) }}>{u.status}</span>
-                {canView(u) && <button style={smallBtn} onClick={(e) => { e.stopPropagation(); openSession(u); }}>View</button>}
-                {u.status === "Completed" && <button style={smallBtn} onClick={(e) => { e.stopPropagation(); downloadResult(u.sessionId); }}>Download</button>}
-                <RemoveBtn onClick={(e) => { e.stopPropagation(); setRecentUploads(removeRecentUpload(u.sessionId)); }} />
-              </div>
-            </div>
-          );
-
-          // ── A finished batch: same card shape as a single (uniform icon + height),
-          //    a "N completed · M failed" line, View details + Download + remove ──
-          const CompletedBatchBar = ({ batchId, label, uploads }: { batchId: string; label: string; uploads: RecentUpload[] }) => {
-            const done = uploads.filter(u => u.status === "Completed").length;
-            const failed = uploads.filter(u => u.status === "Failed" || u.status === "Cancelled").length;
-            return (
-              <div style={cardWrap}>
-                <div style={{ display: "flex", alignItems: "center", gap: "16px", minWidth: 0 }}>
-                  <BatchIcon />
-                  <div style={{ minWidth: 0 }}>
-                    <div style={{ fontFamily: "'Space Grotesk', sans-serif", fontSize: "14px", fontWeight: 600, color: "#111111" }}>{label}</div>
-                    <div style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: "11px", color: "#6a6a6a", marginTop: "2px", display: "flex", alignItems: "center", gap: "6px" }}>
-                      <span>{done} completed</span>
-                      {failed > 0 && (
-                        <>
-                          <span style={{ color: "rgba(0,0,0,0.3)" }}>•</span>
-                          <span style={{ color: "#ef4444" }}>{failed} failed</span>
-                        </>
-                      )}
-                    </div>
-                  </div>
-                </div>
-                <div style={{ display: "flex", alignItems: "center", gap: "12px", flexShrink: 0 }}>
-                  <button style={smallBtn} onClick={() => { track("upload_open_batch_details"); setDetailsBatchId(batchId); }}>View details</button>
-                  <button style={{ ...smallBtn, background: "#002d72", color: "#fff", borderColor: "#002d72" }} onClick={() => downloadBatch(uploads)}>Download</button>
-                  <RemoveBtn onClick={() => removeBatch(uploads)} />
-                </div>
-              </div>
-            );
-          };
-
-          // ── Model comparison: one info card per model, always shown, so the
-          // models can be weighed against each other. Clicking a card selects
-          // it (the pipeline dropdown does the same); the selected card is
-          // outlined + badged. The section stays put - it doesn't collapse or
-          // rearrange based on what's been picked. ──
-          const pickModelFromCard = (id: string) => {
-            if (!ensureAccount()) return;
-            const opt = MODEL_OPTIONS.find((m) => m.id === id);
-            if (modelLocked(id)) {
-              setUpgradeBlock({ reason: "model_locked", feature: opt?.label ?? id, plan: plan as PlanId });
-              return;
-            }
-            track("upload_select_model");
-            modelTouchedRef.current = true;
-            setSelectedModel(id as typeof selectedModel);
-          };
-          const currentModelId = selectedModel === "" ? "None" : selectedModel;
-          const modelBadge = (text: string, color: string) => (
-            <span style={{
-              fontFamily: "'Space Grotesk', sans-serif", fontSize: "9px", fontWeight: 700,
-              letterSpacing: "0.08em", textTransform: "uppercase", color,
-              border: `1px solid ${color}`, borderRadius: "4px", padding: "2px 5px", flexShrink: 0,
-            }}>{text}</span>
-          );
-          // "None" (view-only, no inference) is a real dropdown option but isn't
-          // a model to compare against the other three, so it's left out of the
-          // comparison grid.
-          const modelCards = MODEL_OPTIONS.filter((m) => m.id !== "None").map((m) => {
-            const isCurrent = currentModelId === m.id;
-            const locked = modelLocked(m.id);
-            return (
-              <div
-                key={m.id}
-                role="radio"
-                aria-checked={isCurrent}
-                aria-label={`Select the ${m.label} model`}
-                tabIndex={0}
-                onClick={() => pickModelFromCard(m.id)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" || e.key === " ") { e.preventDefault(); pickModelFromCard(m.id); }
-                }}
-                style={{
-                  background: "#fff",
-                  border: isCurrent ? "1.5px solid #002d72" : "1px solid rgba(0,0,0,0.08)",
-                  boxShadow: isCurrent ? "0 6px 24px rgba(0,45,114,0.12)" : "0 1px 2px rgba(0,0,0,0.04)",
-                  borderRadius: "18px", padding: "32px 28px",
-                  // subgrid: each row below (icon, name, badge, desc, button,
-                  // divider, stats, divider, bullets) shares its height with the
-                  // same row in the other cards, sized to the tallest one - so a
-                  // 3-line description in one card doesn't just push that card's
-                  // own button down, it grows the desc row for every card and
-                  // everything below stays aligned. The parent grid declares the
-                  // 9 row tracks; grid-row: span 9 hands them all to this card.
-                  display: "grid", gridTemplateRows: "subgrid", gridRow: "span 9", rowGap: 0,
-                  cursor: "pointer", textAlign: "center", minWidth: 0, height: "100%",
-                  transition: "border-color 0.15s, box-shadow 0.15s",
-                }}
-              >
-                <div style={{
-                  width: "48px", height: "48px", borderRadius: "12px", flexShrink: 0,
-                  background: isCurrent ? "rgba(0,45,114,0.08)" : "rgba(0,0,0,0.05)",
-                  border: `1px solid ${isCurrent ? "rgba(0,45,114,0.18)" : "rgba(0,0,0,0.1)"}`,
-                  display: "flex", alignItems: "center", justifyContent: "center",
-                  margin: "0 auto 20px",
-                }}>
-                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke={isCurrent ? "#002d72" : "#111111"} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                    <path d="M9.5 2h5l.5 4.5 3.5 2-1 5-3 2.5-.5 4.5h-5l-.5-4.5-3-2.5-1-5 3.5-2z" />
-                    <circle cx="12" cy="12" r="2.5" />
-                  </svg>
-                </div>
-
-                <div style={{ fontFamily: "'Space Grotesk', sans-serif", fontSize: "18px", fontWeight: 700, color: "#111111", alignSelf: "start" }}>
-                  {m.label}
-                </div>
-                <div style={{ display: "flex", justifyContent: "center", alignItems: "start", gap: "6px", flexWrap: "wrap", marginTop: "8px" }}>
-                  {isCurrent && modelBadge("Selected", "#002d72")}
-                  {locked && modelBadge("Donate", "#8f6a00")}
-                </div>
-
-                <div style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: "12px", color: "#6a6a6a", lineHeight: 1.6, marginTop: "14px", alignSelf: "start" }}>
-                  {m.desc}
-                </div>
-
-                <button
-                  type="button"
-                  tabIndex={-1}
-                  style={{
-                    alignSelf: "start", marginTop: "24px", width: "100%", padding: "11px 16px", borderRadius: "999px",
-                    fontFamily: "'Space Grotesk', sans-serif", fontSize: "13px", fontWeight: 600,
-                    background: isCurrent ? "#002d72" : "#fff",
-                    color: isCurrent ? "#fff" : "#002d72",
-                    border: "1.5px solid #002d72", cursor: "pointer", pointerEvents: "none",
-                  }}
-                >
-                  {isCurrent ? "Currently selected" : locked ? "Donate to unlock" : "Select this model"}
-                </button>
-
-                <div style={{ height: "1px", background: "rgba(0,0,0,0.08)", margin: "28px 0 0", alignSelf: "start", width: "100%" }} />
-
-                <div style={{ alignSelf: "start", marginTop: "24px" }}>
-                  {m.quickFacts && (
-                    <div style={{ display: "flex", flexDirection: "column", gap: "22px" }}>
-                      {m.quickFacts.map((f) => (
-                        <div key={f.label}>
-                          <div style={{ fontFamily: "'Space Grotesk', sans-serif", fontSize: "21px", fontWeight: 700, color: "#111111" }}>
-                            {f.value}
-                          </div>
-                          <div style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: "10px", color: "#8f8f8f", marginTop: "4px" }}>
-                            {f.label}
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-
-                <div style={{ height: "1px", background: "rgba(0,0,0,0.08)", margin: "24px 0 0", alignSelf: "start", width: "100%" }} />
-
-                <div style={{ alignSelf: "start", marginTop: "20px" }}>
-                  {m.details && (
-                    <ul style={{ margin: 0, padding: 0, listStyle: "none", display: "flex", flexDirection: "column", gap: "12px", textAlign: "left" }}>
-                      {m.details.map((line, i) => (
-                        <li key={i} style={{
-                          fontFamily: "'JetBrains Mono', monospace", fontSize: "12px", color: "#6a6a6a",
-                          lineHeight: 1.5, paddingLeft: "14px", position: "relative",
-                        }}>
-                          <span style={{ position: "absolute", left: 0, color: "#002d72" }}>·</span>
-                          {line}
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                </div>
-              </div>
-            );
-          });
-
-          return (
-            <>
-              <div style={{ marginTop: "32px" }}>
-                <SectionLabel>Choose a model</SectionLabel>
-                <div style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: "11px", color: "#8f8f8f", marginTop: "-8px", marginBottom: "20px" }}>
-                  Compare what each model does and click one to pick it - or use the Model dropdown above.
-                </div>
-                <div
-                  role="radiogroup"
-                  aria-label="Segmentation model"
-                  style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))", gridTemplateRows: "repeat(9, auto)", gap: "28px" }}
-                >
-                  {modelCards}
-                </div>
-              </div>
-
-
-              {finished.length > 0 && (
-                <div style={{ marginTop: "32px" }}>
-                  <SectionLabel>Completed Uploads</SectionLabel>
-                  <div style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: "11px", color: "#8f8f8f", marginTop: "-8px", marginBottom: "12px" }}>
-                    Scans waiting for you to look at them - once viewed, they move to History.
-                  </div>
-                  <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
-                    {finished.map(g =>
-                      g.kind === "single"
-                        ? <CompletedCard key={g.upload.sessionId} u={g.upload} />
-                        : <CompletedBatchBar key={g.batchId} batchId={g.batchId} label={g.label} uploads={g.uploads} />
-                    )}
-                  </div>
-                </div>
-              )}
-
-              {older.length > 0 && (
-                <button type="button" className="upload-history-link"
-                  onClick={() => navigate("/account/history")}
-                  style={{ marginTop: finished.length > 0 ? undefined : "32px" }}>
-                  {older.length} {older.length === 1 ? "scan" : "scans"} in History →
-                </button>
-              )}
-            </>
-          );
-        })()}
+        {modelInfoOpen && <div className="workspace-info-backdrop" onClick={() => setModelInfoOpen(false)}>
+          <div ref={modelInfoDialog} className="workspace-info-dialog" role="dialog" aria-modal="true" aria-labelledby="workspace-model-info-title" onClick={(event) => event.stopPropagation()}>
+            <div className="workspace-info-heading"><div><span>Additional info</span><h2 id="workspace-model-info-title">{currentModelInfo.label === "None" ? "View only" : currentModelInfo.label}</h2></div>
+              <button type="button" aria-label="Close additional info" onClick={() => setModelInfoOpen(false)}>×</button></div>
+            <p>{currentModelInfo.desc}</p>
+            {currentModelInfo.quickFacts && <dl className="workspace-model-facts">{currentModelInfo.quickFacts.map((fact) => <div key={fact.label}><dt>{fact.label}</dt><dd>{fact.value}</dd></div>)}</dl>}
+            <ul>{currentModelInfo.details?.map((detail) => <li key={detail}>{detail}</li>)}</ul>
+            {selectedModel === "LesionSegmenter" && <p>Primary result: {LESION_OPTIONS.find((lesion) => lesion.id === lesionTarget)?.label}. All supported lesions are computed in one pass.</p>}
+          </div>
+        </div>}
 
         <UpgradeDialog block={upgradeBlock} onClose={() => setUpgradeBlock(null)} />
 
@@ -3025,6 +3838,7 @@ const UploadPage: React.FC = () => {
             <BatchDetailsModal
               label={label}
               uploads={uploads}
+              phases={sessionPhases}
               onClose={() => setDetailsBatchId(null)}
               onView={(u) => {
                 if (!u.viewed) setRecentUploads(markRecentUploadViewed(u.sessionId));
@@ -3032,11 +3846,13 @@ const UploadPage: React.FC = () => {
               }}
               onDownloadScan={(u) => downloadResult(u.sessionId)}
               onDownloadAll={() => downloadBatch(uploads)}
+              downloadBusy={downloadBusy}
+              downloadMessage={downloadMessage}
             />
           );
         })()}
       </div>
-      <SiteFooter />
+
     </div>
   );
 };

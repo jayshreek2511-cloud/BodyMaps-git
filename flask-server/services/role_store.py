@@ -1,8 +1,16 @@
 """Roles: who holds them, who can hand them out, and the account list the admin
 UI searches.
 
-One role exists. ``admin`` gates the usage dashboard, this module's own
-grant/revoke endpoints, and — through ``plan_store`` — every plan limit.
+``admin`` gates the usage dashboard, this module's own grant/revoke endpoints,
+and — through ``plan_store`` — every plan limit. ``annotator`` lets an account
+replace the shared version of a dataset scan's segmentation (see
+``api_blueprint.save_segmentation_shared``); it carries none of admin's powers.
+
+Changing what every visitor sees is deliberately narrower than being an admin. Only
+``annotation_manager`` may hand out or withdraw ``annotator`` (from the Accounts tab or
+with a temporary code), and a manager can save for everyone too. An admin who is not
+also an annotator or manager cannot. ``annotation_manager`` itself is never granted
+through the website: only on the server, with ``scripts/grant_role.py``.
 
 An unknown role name is refused rather than stored: the set of roles is a fixed
 vocabulary, and a typo'd "adminn" that stores cleanly is a grant that silently
@@ -26,8 +34,13 @@ from models.user import User
 from models.user_role import UserRole
 
 ROLE_ADMIN = "admin"
+ROLE_ANNOTATOR = "annotator"
+ROLE_ANNOTATION_MANAGER = "annotation_manager"
 
-ROLES = frozenset({ROLE_ADMIN})
+ROLES = frozenset({ROLE_ADMIN, ROLE_ANNOTATOR, ROLE_ANNOTATION_MANAGER})
+
+# Who may save a dataset scan for everyone.
+ANNOTATING_ROLES = frozenset({ROLE_ANNOTATOR, ROLE_ANNOTATION_MANAGER})
 
 # Guardrails on revoke. Both exist to stop the system reaching a state with no
 # admin left, which nothing short of shell access can undo.
@@ -230,11 +243,17 @@ def bootstrap_emails() -> list[str]:
 
 
 def ensure_bootstrap_admins() -> list[str]:
-    """Grant admin to every ADMIN_EMAILS address that has an account.
+    """Grant admin to every ADMIN_EMAILS address that has a verified account.
 
     Additive only: it never revokes. Taking admin away from someone dropped from
     the env var should be a deliberate act through the UI, not a side effect of
     a deploy editing a variable.
+
+    Registering needs no proof of the mailbox, so anyone could sign up as a
+    listed address before its owner does. Only an account that proved the
+    email (the verification link, or a provider that vouches for it) is
+    promoted; an unverified one is picked up on the first boot after it is
+    verified.
     """
     emails = bootstrap_emails()
     if not emails:
@@ -242,9 +261,15 @@ def ensure_bootstrap_admins() -> list[str]:
 
     with session_scope() as s:
         rows = s.execute(
-            select(User.id).where(User.email.in_(emails), User.is_system.is_(False))
-        ).scalars().all()
+            select(User.id, User.email_verified_at).where(
+                User.email.in_(emails), User.is_system.is_(False))
+        ).all()
 
-    for user_id in rows:
+    granted = [user_id for user_id, verified_at in rows if verified_at is not None]
+    waiting = len(rows) - len(granted)
+    if waiting:
+        print(f"[role_store] {waiting} ADMIN_EMAILS account(s) left without admin "
+              "until the email is verified", flush=True)
+    for user_id in granted:
         grant(user_id, ROLE_ADMIN, granted_by=None)
-    return list(rows)
+    return granted

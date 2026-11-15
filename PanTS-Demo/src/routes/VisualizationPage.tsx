@@ -6,8 +6,6 @@ import { Niivue } from "@niivue/niivue";
 import {
     IconAdjustmentsHorizontal,
     IconAngle,
-    IconArrowBackUp,
-    IconArrowForwardUp,
     IconArrowsCross,
     IconArrowUpRight,
     IconPencil,
@@ -20,13 +18,14 @@ import {
     IconClick,
     IconEye,
     IconFlipHorizontal,
+    IconFlipVertical,
     IconGrid3x3,
     IconHome,
     IconId,
+    IconKeyboard,
     IconLasso,
     IconLayoutSidebarRight,
     IconListDetails, IconMicrophone, IconPlayerPause, IconPlayerPlay, IconPointer, IconReport,
-    IconRotateClockwise,
     IconRuler2,
     IconScanEye,
     IconShare,
@@ -34,17 +33,20 @@ import {
     IconTrash,
     IconUsersGroup,
     IconX,
-    IconZoomIn
+    IconZoomIn,
 } from "@tabler/icons-react";
 import React, { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { createPortal } from "react-dom";
-import { buildMaskFilter } from "../helpers/CornerstoneNifti2";
-import { useLocation, useParams } from "react-router-dom";
+import { buildMaskFilter, MAX_ZOOM, MIN_ZOOM, refineClassWithModel } from "../helpers/CornerstoneNifti2";
+import { Link, useLocation, useParams } from "react-router-dom";
+import { useDialogFocus } from "../hooks/useDialogFocus";
 import AISidebar from "../components/AIAssistant/AISidebar";
 import { track } from "../helpers/analytics";
 import { buildViewerActions } from "../components/AIAssistant/assistantActions";
 import MeasurementPanel from "../components/MeasurementPanel/MeasurementPanel";
+import MessagePage from "../components/MessagePage";
 import { SegmentationMeshViewer } from "../components/viewer/MeshViewer";
+import { probeSessionVolume } from '../helpers/viewer/sessionProbe';
 import { captureMeshCanvas } from "../helpers/viewer/meshCapture";
 import OrganCheckbox from "../components/OrganCheckbox";
 import PercentileBar from "../components/PercentileBar";
@@ -55,7 +57,6 @@ import SliceJumpInput from "../components/SliceJumpInput";
 import { SoloChallengeDock, SoloChallengeHeader } from "../education/SoloChallengeChrome";
 import { QuizPracticeDock, QuizPracticeHeader } from "../education/QuizPracticeChrome";
 import type { QuizPracticeController, SoloChallengeController } from "../education/types";
-import SegmentsPopup from "../components/segmentation/SegmentsPopup";
 import MarginPanel from "../components/segmentation/MarginPanel";
 import IslandsPanel from "../components/segmentation/IslandsPanel";
 import LogicalOperatorsPanel from "../components/segmentation/LogicalOperatorsPanel";
@@ -70,16 +71,22 @@ import HollowFlyout from "../components/segmentation/HollowFlyout";
 import LevelTracingFlyout from "../components/segmentation/LevelTracingFlyout";
 import { useScissorsTool } from "../helpers/viewer/useScissorsTool";
 import { useInteractivePromptTool } from "../helpers/viewer/useInteractivePromptTool";
+import { useEditedCatalogIds } from "../helpers/viewer/useEditedCatalogIds";
+import { loadSegmentationMetadata } from "../helpers/viewer/segmentationMetadata";
+import { useAuthIfPresent } from "../contexts/authContext";
 import { loadRecentUploads, renameRecentUpload } from "../helpers/recentUploads";
 import {
   applyMargin, getActualMarginMm,
   applyIslandsOperation, applyLogicalOperator, applySmoothing,
   deleteSegmentEverywhere, getSegmentAtVoxel, getActiveEditSegment, type LogicalOperation,
-  type LevelTraceOperation
+  type LevelTraceOperation, saveSegmentation, saveSharedSegmentation, fetchSharedAnnotationStatus, type SharedAnnotationStatus
 } from "../helpers/CornerstoneNifti2";
 import {
     API_BASE,
     APP_CONSTANTS,
+    AtlasOrganSystems,
+    CANCERVERSE_TUMOR_IDS,
+    HIDDEN_BY_DEFAULT_IDS,
     segmentation_categories,
     segmentation_category_colors,
 } from "../helpers/constants";
@@ -93,6 +100,7 @@ import {
     BIDIRECTIONAL_TOOL,
     captureViewportImages,
     centerOnCursor,
+    cancelMeasurementInProgress,
     clearMaskEditCursor,
     clearMeasurements,
     createNewAnnotationClass,
@@ -104,13 +112,17 @@ import {
     ELLIPSE_TOOL,
     enableVolume3D,
     flipPaneHorizontal,
+    flipPaneVertical,
     FREEHAND_ROI_TOOL,
     getCrosshairMm,
     getCurrentVolumeModality,
     getCustomSegmentLabels,
+    setSavedStructureName,
     getMeasurementSummaries,
     getSharedMprView,
     getOrganCentroids,
+    getPresentSegmentIndices,
+    getSegmentationExport,
     getOrganLabelAtPoint,
     getOrganLabelOnClick,
     LENGTH_TOOL,
@@ -124,11 +136,9 @@ import {
     resetMprOrientation,
 	releasePrimaryMouseTools,
     ROI_TOOL,
-    rotatePane90Clockwise,
     setActiveMaskEditTool,
     setActiveMeasurementTool,
     setFillOpacity,
-    setOutlineOpacity,
     setPaneSliceIndex,
     setReferenceLinesEnabled,
     setVisibilities,
@@ -140,6 +150,7 @@ import {
     subscribeToMeasurementChanges,
     subscribeToMprViewChanges,
     subscribeToSegmentationEdits,
+    subscribeToSegmentationLoaded,
     subscribeToSliceChanges,
     subscribeToVolumeProgress,
     toggleCrosshairTool,
@@ -161,21 +172,32 @@ import {
 	endBrushMaskGuard,
 } from "../helpers/CornerstoneNifti2";
 import { useSmartFill } from "../helpers/viewer/useSmartFill";
-import { hasSegmentationVolume } from "../helpers/CornerstoneNifti2"; 
+import { hasSegmentationVolume } from "../helpers/CornerstoneNifti2";
 import { useLevelTracing } from "../helpers/viewer/useLevelTracing";
+import { ConfirmBar } from "../components/viewer/ConfirmBar";
 import AnnotationToolbar, {
 	type PrimaryEditTool,
 	type ScissorsOptions,
 } from "../components/viewer/AnnotationToolbar";
+import { TOOL_INFO, isAiTool } from "../components/viewer/annotationToolbarState";
+import { useSegmentationSave } from "../helpers/viewer/useSegmentationSave";
+import { downloadBytes, labelmapToNiftiGz, segmentationFileName } from "../helpers/viewer/segmentationFile";
+import { dropStaleGuardEntry, guardLeaving } from "../helpers/leaveGuard";
 import { setMaskBrushSize } from "../helpers/CornerstoneNifti2";
 import { useMorphPicker } from "../helpers/viewer/useMorphPicker";
+import { CT_WINDOWS } from "../helpers/ctWindows";
+import { intensityUnit, mrWindowPresets, type MrWindowPreset, type ScanAnalysis, type ScanModality } from "../helpers/scanModality";
+import { escapeWasUsed, NON_TEXT_INPUT_TYPES } from "../helpers/viewer/escapeUsed";
 import { useToolbarFlyout } from "../helpers/viewer/useToolbarFlyout";
 import { useLassoTool } from "../helpers/viewer/useLassoTool";
 import { useFocusedPane } from "../helpers/viewer/useFocusedPane";
+import { axialSliceBarKeyStep } from "../helpers/viewer/sliceBarKeys";
 import { useKeyboardShortcuts } from "../helpers/viewer/useKeyboardShortcuts";
+import { loadViewerPrefs, saveViewerPrefs } from "../helpers/viewer/viewerPrefs";
+import { ShortcutSheet } from "../components/viewer/ViewerHelp";
 import { type MaskingArea } from "../components/segmentation/MaskingSelect";
 import { getLocalDicomFiles, loadLocalDicomSeries } from "../helpers/dicomLocal";
-import { loadLocalNiftiAsRawBlobUrl } from "../helpers/localNifti";
+import { getLocalNiftiFile, loadLocalNiftiAsRawBlobUrl } from "../helpers/localNifti";
 import {
     describeBasis,
     loadOrganNorms,
@@ -194,13 +216,14 @@ import {
 } from "../helpers/readingSession";
 import { toolDisplayName, type ReportMeasurement } from "../helpers/sessionReport";
 import {getPanTSId } from "../helpers/utils";
+import { isAbdomenAtlasCaseId, isServerOnlyCaseId } from "../helpers/caseIds";
 import { filenameToName } from "../helpers/utils.name";
-import { decodeViewerState, encodeViewerState } from "../helpers/viewerShareState";
+import { decodeViewerState, encodeViewerState, VIEWER_STATE_PARAMS } from "../helpers/viewerShareState";
 import { LiveRoomDock, LiveRoomHeader } from "../liveRooms/LiveRoomChrome";
 import LiveRoomCreateDialog from "../liveRooms/LiveRoomCreateDialog";
 import { appRootRelativeUrl } from "../liveRooms/protocol";
 import type { LiveRoomController, LiveRoomMaskPatch } from "../liveRooms/types";
-import { type CheckBoxData } from "../types";
+import { type CheckBoxData, type OrganSystemsAllType } from "../types";
 import "./VisualizationPage.css";
 import LiveWireOverlay from "../components/viewer/LiveWireOverlay";
 
@@ -336,7 +359,7 @@ const CT_PRESETS = [
 	{ name: "Soft Tissue", width: 400, center: 40 },
 	{ name: "Bone", width: 1800, center: 400 },
 	{ name: "Lung", width: 1500, center: -600 },
-	{ name: "Liver", width: 150, center: -50 }, // Brightness 50 (= -center), Contrast 150 (= width)
+	{ name: "Liver", ...CT_WINDOWS.liver },
 	{ name: "Brain", width: 80, center: 40 },
 	{ name: "Angio", width: 600, center: 150 }, // contrast-enhanced vessels (CTA)
 ] as const;
@@ -554,6 +577,7 @@ type VisualizationPageProps = {
 };
 
 function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: VisualizationPageProps = {}) {
+	const ownerId = useAuthIfPresent()?.user?.id;
 	// References and state
 	const params = useParams();
 	const isLiveRoom = Boolean(liveRoom);
@@ -564,7 +588,9 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 	const quizPracticeMaskUrl = quizPractice?.maskUrl;
 	const pantsCase = liveRoom?.metadata.case_id ?? soloChallenge?.challenge.case_id ?? quizPractice?.pack.case_id ?? params.caseId;
 	const isCvCase = String(pantsCase ?? "").toUpperCase().startsWith("CV");
-	const sessionId = liveRoom || soloChallenge || quizPractice ? undefined : params.sessionId;
+	const isAtlasCase = isAbdomenAtlasCaseId(pantsCase);
+	const isServerOnlyCase = isServerOnlyCaseId(pantsCase);
+	const sessionId = liveRoom || soloChallenge || quizPractice ? undefined : params.sessionId ?? params.reconstructionId;
 	// Local DICOM mode (/dicom): a folder of .dcm files picked on the Upload page,
 	// viewed entirely in-browser. No backend case, so no segmentation layer.
 	const routerLocation = useLocation();
@@ -574,7 +600,13 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 	// seg-less, so they share the same "hide segmentation UI, default to 3D volume" behavior.
 	const isLocalNifti = !liveRoom && !soloChallenge && !quizPractice && routerLocation.pathname === "/local-nifti";
 	const isLocal = isDicom || isLocalNifti;
+	const isReconstruction = Boolean(sessionId) && !params.sessionId && Boolean(params.reconstructionId);
+	const noSeg = isLocal || isReconstruction;
 	const [dicomError, setDicomError] = useState<string | null>(null);
+	const [loading, setLoading] = useState(true);
+	const [sessionError, setSessionError] = useState(false);
+	const [caseError, setCaseError] = useState(false);
+	const [probeAttempt, setProbeAttempt] = useState(0);
 
 
 	// Where to load the volumes from. Per the maintainer's rule, dataset cases load
@@ -588,89 +620,137 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 	// Whether the local volumes exist (enables the HD toggle). Dataset cases default to
 	// the low-res copy for fast loading; ?hd=1 in the URL requests full resolution.
 	const [localAvailable, setLocalAvailable] = useState(false);
-	const isHd = liveRoom
-		? liveRoom.metadata.resolution === "full"
-		: typeof window !== "undefined" && new URLSearchParams(window.location.search).get("hd") === "1";
+	// pen unlock for upload sessions: upload sessions are already full-res, so they count as HD
+	const isHd = !!sessionId || (liveRoom ? liveRoom.metadata.resolution === "full" : (typeof window !== "undefined" && new URLSearchParams(window.location.search).get("hd") === "1"));
 	
 	const [showAnnotationToolbar, setShowAnnotationToolbar] = useState(false);
 	useEffect(() => {
 		if (!showAnnotationToolbar) setEditMode((m) => (m === "brush" || m === "eraser" || m === "lasso" ? null : m));
 	}, [showAnnotationToolbar]);
 
-	// Refs into UI outside AnnotationToolbar (segments popup, slice-jump
-	// overlay) so its Overview walkthrough can still spotlight them.
-	const annotationPopupRef = useRef<HTMLDivElement>(null);
-	const annotationPopupDragRef = useRef<HTMLDivElement>(null);
-	const annotationPopupMinRef = useRef<HTMLButtonElement>(null);
 	// Lets the topbar's auto-close handler below distinguish "this click was
 	// the pencil button itself" from "this click was some other toolbar
 	// control", so the two handlers don't double-toggle annotation mode.
 	const annotatePencilRef = useRef<HTMLButtonElement>(null);
-	// Wraps the standalone Undo/Redo buttons so the topbar's "close the
-	// annotation ribbon on any other click" handler (below) can exclude
-	// them too — otherwise clicking Undo while the ribbon is open bubbles
-	// up and immediately closes the ribbon, which reads as "undo closed
-	// the toolbar I just opened." Undo/redo should never affect ribbon
-	// visibility, only mask/measurement history.
-	const undoRedoGroupRef = useRef<HTMLDivElement>(null);
 	const sliceJumpWrapRef = useRef<HTMLDivElement>(null);
 
 	useEffect(() => {
 		let cancelled = false;
+		const sourceController = new AbortController();
 		const resolveSources = async () => {
 			if (isLocal) return; // local files, not URLs — the setup effect handles them
 			// A case/reveal replacement must first invalidate the currently displayed
 			// sources so no interaction can continue against the previous medical data.
 			setCtUrl(null);
 			setSegUrl(null);
+			setSessionError(false);
+			setCaseError(false);
 			if (sessionId) {
-				setCtUrl(`${API_BASE}/api/session-ct/${sessionId}`);
-				setSegUrl(`${API_BASE}/api/session-segmentation/${sessionId}`);
+				// The volume loader never reports an HTTP status, so a session the
+				// reader cannot open would spin forever. Bound this preliminary
+				// check too: it precedes the volume loader's five-minute deadline.
+				const ctPath = isReconstruction ? "session-reconstruction" : "session-ct";
+				setDicomError(null);
+				setLoading(true);
+				let admitted: boolean;
+				try {
+					admitted = await probeSessionVolume(`${API_BASE}/api/${ctPath}/${sessionId}`, sourceController.signal);
+				} catch (error) {
+					if (cancelled) return;
+					setDicomError(error instanceof Error ? error.message : 'The scan service could not be reached. Please try again.');
+					setLoading(false);
+					return;
+				}
+				if (cancelled) return;
+				if (!admitted) {
+					setSessionError(true);
+					return;
+				}
+				setCtUrl(`${API_BASE}/api/${ctPath}/${sessionId}`);
+				setSegUrl(isReconstruction ? null : `${API_BASE}/api/session-segmentation/${sessionId}`);
 				return;
 			}
 			const id = pantsCase ?? "1";
-			const isCvCase = String(id).toUpperCase().startsWith("CV");
-			// getPanTSId produces a garbage value for CV ids, but it's only used in the HF
-			// fallback URLs which are never reached for CV (CT is always on the JHU server).
-			const p = isCvCase ? "" : getPanTSId(id);
+			const serverOnlyCase = isServerOnlyCaseId(id);
+			// getPanTSId produces a garbage value for CV and BDMAP ids, but server-only
+			// cases are always read from the lab server.
+			const p = serverOnlyCase ? "" : getPanTSId(id);
 			const localCt = `${API_BASE}/api/get-main-nifti/${id}.nii.gz`;
 			const localSeg = `${API_BASE}/api/get-segmentations/${id}.nii.gz`;
 			const challengeSeg = soloChallengeMaskUrl ?? null;
 			const hfCt = `https://huggingface.co/datasets/BodyMaps/iPanTSMini/resolve/main/image_only/${p}/ct.nii.gz?download=true`;
-			const hfSeg = `https://huggingface.co/datasets/BodyMaps/iPanTSMini/resolve/main/mask_only/${p}/combined_labels.nii.gz?download=true`;
+			// Mirror masks use source IDs. Keep them behind the backend schema
+			// adapter so fallback viewing and AI refinement share viewer IDs.
+			const hfSeg = `${localSeg}?source=hf`;
 			// HEAD probe: fast, doesn't download the volume; 404/500 → use HF fallback.
-			const localOk = await fetch(localCt, { method: "HEAD" }).then((r) => r.ok).catch(() => false);
+			const localStatus = await fetch(localCt, { method: "HEAD", signal: sourceController.signal }).then((r) => r.status).catch(() => 0);
+			if (cancelled) return;
+			// Never bypass a withdrawn showcase/session grant through the public mirror.
+			if (localStatus === 401 || localStatus === 403) {
+				setCaseError(true);
+				return;
+			}
+			const localOk = localStatus >= 200 && localStatus < 300;
+			if (!localOk && localStatus === 404) {
+				// The volume loader never reports an HTTP status either, so a case id that
+				// exists nowhere would spin until the five-minute deadline. Only a definite
+				// answer counts: the lab's server saying 404 for a CV or BDMAP id, whose CT lives
+				// nowhere else, and for the rest the mirror saying 404 as well. A 5xx (the
+				// dataset storage can be down while the case exists), a cold backend or a
+				// network failure still falls through to the loader, which retries.
+				const missing = serverOnlyCase
+					|| await fetch(hfCt, { method: "HEAD" }).then((r) => r.status === 404).catch(() => false);
+				if (cancelled) return;
+				if (missing) {
+					setCaseError(true);
+					return;
+				}
+			}
+			// CancerVerse has tumor masks only, for the scans with an annotated tumor, and AbdomenAtlas masks
+			// are built on the server. For any other scan the route answers {"masks_available": false}
+			// (JSON, HTTP 200), which hangs the nifti loader, so only hand the viewer the mask when the
+			// answer really is a gzip volume. Decided here, before the CT URL is set, so the viewer loads
+			// once with or without the mask.
+			const serverMaskOk = serverOnlyCase
+				? await fetch(localSeg, { method: "HEAD" })
+						.then((r) => r.ok && (r.headers.get("content-type") ?? "").includes("gzip"))
+						.catch(() => false)
+				: false;
 			if (cancelled) return;
 			setLocalAvailable(localOk);
 			// Keep the categorical mask at full resolution even while the CT uses its fast
 			// preview. Cornerstone aligns both volumes in world space; downsampling labels
 			// creates avoidable stair-stepping and loses small structures.
 			const resParam = isHd ? "" : "?res=low";
-			setCtUrl(localOk ? `${localCt}${resParam}` : hfCt);
-			// CancerVerse cases have no masks yet — /api/get-segmentations returns
-			// {"masks_available": false} (JSON, HTTP 200) which hangs the nifti loader.
-			// Skip the seg URL entirely so the viewer opens CT-only without hanging.
+			setCtUrl(localOk || serverOnlyCase ? `${localCt}${resParam}` : hfCt);
+			// CancerVerse and AbdomenAtlas scans without a built mask open CT-only.
 			if (isLiveRoom) {
 				setSegUrl(liveRoomMaskUrl ?? null);
 			} else if (isSoloChallenge) {
 				setSegUrl(challengeSeg);
 			} else if (isQuizPractice) {
 				setSegUrl(quizPracticeMaskUrl ?? null);
-			} else if (isCvCase) {
-				setSegUrl(null);
+			} else if (serverOnlyCase) {
+				setSegUrl(serverMaskOk ? `${localSeg}${resParam}` : null);
 			} else {
 				setSegUrl(localOk ? `${localSeg}${resParam}` : hfSeg);
 			}
 		};
 		resolveSources();
-		return () => { cancelled = true; };
-	}, [pantsCase, sessionId, isHd, isLocal, isLiveRoom, isQuizPractice, isSoloChallenge, liveRoomMaskUrl, quizPracticeMaskUrl, soloChallengeMaskUrl]);
+		return () => { cancelled = true; sourceController.abort(); };
+	}, [pantsCase, sessionId, isReconstruction, probeAttempt, isHd, isLocal, isLiveRoom, isQuizPractice, isSoloChallenge, liveRoomMaskUrl, quizPracticeMaskUrl, soloChallengeMaskUrl]);
 
 	// Flip between low-res and full-res by reloading the route — a fresh mount cleanly
 	// re-inits the Cornerstone/NiiVue contexts (re-running them in place is fragile).
 	const toggleHd = () => {
 		const params = new URLSearchParams(window.location.search);
-		if (isHd) params.delete("hd");
+		if ((saveState.status === "dirty" || saveState.status === "error" || getMeasurementSummaries().length > 0) && !window.confirm("Switching resolution reloads the scan and discards your unsaved edits and measurements. Continue?")) return;
+		if (shareStateAppliedRef.current) {
+			const hidden = checkState.reduce<number[]>((ids, visible, id) => { if (id > 0 && !visible) ids.push(id); return ids; }, []);
+			const state = encodeViewerState({ view: viewMode, ww: windowWidth, wc: windowCenter, opacity: opacityValue, hidden, crosshair: getCrosshairMm() ?? undefined, hd: !isHd });
+			for (const key of VIEWER_STATE_PARAMS) params.delete(key);
+			for (const [key, value] of state) params.set(key, value);
+		} else if (isHd) params.delete("hd");
 		else params.set("hd", "1");
 		const qs = params.toString();
 		window.location.href = `${window.location.pathname}${qs ? `?${qs}` : ""}`;
@@ -714,14 +794,11 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 	}, [checkState, isSoloChallenge, liveRoom?.metadata.mode, liveRoom?.quiz?.reveal, quizPractice, soloChallenge?.result]);
 	const [NV, _setNV] = useState<Niivue | undefined>();
 	const [checkBoxData, setCheckBoxData] = useState<CheckBoxData[]>([]);
-	// Fill (solid color wash) and outline (border) opacity are independent sliders — see
-	// setFillOpacity/setOutlineOpacity. Outline defaults to 0 (off), matching how the mask
-	// looked before this split existed (borders were never actually rendered).
+	// Fill (solid colour wash) opacity is a slider; the border around each structure is a fixed part of the look
+	// (see DEFAULT_SEGMENTATION_CONFIG).
 	const [opacityValue, setOpacityValue] = useState(
 		APP_CONSTANTS.DEFAULT_SEGMENTATION_OPACITY * 100
 	);
-	
-	const [outlineOpacityValue, setOutlineOpacityValue] = useState(0);
 	// Current/total slice per MPR pane, for the "245/519" caption + drag scrollbar.
 	// One event per case actually opened in the viewer — not per re-render, and
 	// not for a viewer opened on a local file, which has no case behind it.
@@ -740,8 +817,14 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 	// Matches the "Soft Tissue" CT_PRESETS entry (W 400 / L 40) — activePreset below
 	// defaults to that same preset, so the readout and the pre-highlighted button
 	// should agree on first load instead of showing a level the preset never set.
-	const [windowWidth, setWindowWidth] = useState(400);
-	const [windowCenter, setWindowCenter] = useState(40);
+	// --- Remembered readout preferences ------------------------------------
+	// Read once so each preference-shaped useState below can seed itself from
+	// what this reader used last time instead of a hardcoded default. See
+	// helpers/viewer/viewerPrefs.ts for the shape and the validation; a
+	// deep-link or live-room state still overrides any of these later.
+	const savedPrefs = useMemo(() => loadViewerPrefs(), []);
+	const [windowWidth, setWindowWidth] = useState(savedPrefs.window?.width ?? 400);
+	const [windowCenter, setWindowCenter] = useState(savedPrefs.window?.center ?? 40);
 	const [maskingArea, setMaskingArea] = useState<MaskingArea>("everywhere");
 	// Resolves the global masking selection into the concrete inputs the existing
 	// helper functions expect: which segment ids an "all/visible segments" operation
@@ -779,7 +862,7 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 	const [viewportIds, setViewportIds] = useState<string[]>([]);
 	const [volumeId, setVolumeId] = useState<string | null>(null);
 	const [showReportScreen, setShowReportScreen] = useState(false);
-	const [showStats, setShowStats] = useState(false);
+	const [showStats, setShowStats] = useState(savedPrefs.panels?.stats ?? false);
 	const [showAISidebar, setShowAISidebar] = useState(false);
 	// Width (px) of the AI sidebar; drag-resizable from its left edge. Both the
 	// sidebar and the content shift read this via the --vp-ai-width CSS var.
@@ -802,7 +885,7 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 	// already supplies demographics). demographicsTriedRef guards the fetch so it only
 	// ever runs once per case, even if no matching row is found (in which case
 	// caseMetadata stays null and the panel shows its "not available" state).
-	const [showMetadata, setShowMetadata] = useState(false);
+	const [showMetadata, setShowMetadata] = useState(savedPrefs.panels?.metadata ?? false);
 	const [caseMetadata, setCaseMetadata] = useState<Record<string, unknown> | null>(null);
 	const demographicsTriedRef = useRef(false);
 	// Measured download progress for the loading screen (from the nifti loader's real
@@ -828,10 +911,9 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 		const ro = new ResizeObserver(sync);
 		ro.observe(el);
 		return () => ro.disconnect();
-	}, []);
+	}, [sessionError, caseError]);
 	const stageRef = useRef<HTMLDivElement>(null);
 	const [showOrganDetails, setShowOrganDetails] = useState(false);
-	const [loading, setLoading] = useState(true);
 	const [viewerReady, setViewerReady] = useState(false);
 	const [acceptedViewerVolumeId, setAcceptedViewerVolumeId] = useState<string | null>(null);
 	const viewerReadyRef = useRef(false);
@@ -841,6 +923,11 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 		setAcceptedViewerVolumeId(null);
 		setLoading(true);
 	}, [caseId, liveRoomMaskUrl, quizPracticeMaskUrl, soloChallengeMaskUrl]);
+	// Keyboard reference is available on request, without interrupting a scan.
+	const [shortcutsOpen, setShortcutsOpen] = useState(false);
+	const openShortcuts = useCallback(() => {
+		setShortcutsOpen(true);
+	}, []);
 	// Do not make the report request part of the critical imaging path. Once the
 	// CT and viewer are visible, prepare the compact report payload while the
 	// browser is idle. The shared helper de-duplicates the eventual Report button
@@ -850,7 +937,7 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 			!viewerReady ||
 			!pantsCase ||
 			isLocal ||
-			isCvCase ||
+			isServerOnlyCase ||
 			isLiveRoom ||
 			isSoloChallenge ||
 			isQuizPractice
@@ -870,7 +957,7 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 
 		const handle = window.setTimeout(prepare, 2_000);
 		return () => window.clearTimeout(handle);
-	}, [viewerReady, pantsCase, isLocal, isCvCase, isLiveRoom, isSoloChallenge, isQuizPractice]);
+	}, [viewerReady, pantsCase, isLocal, isServerOnlyCase, isLiveRoom, isSoloChallenge, isQuizPractice]);
 	const [crosshairMm, setCrosshairMm] = useState<[number, number, number] | null>(null);
 	const [labelColorMap, setLabelColorMap] = useState<{ [key: number]: Color }>(
 		segmentation_category_colors
@@ -884,7 +971,7 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 	// toggle for on/off. The imperative apply happens in the effect below, which also
 	// re-applies after any volume reload (a fresh tool group always starts with every tool
 	// disabled).
-	const [referenceLinesOn, setReferenceLinesOn] = useState(false);
+	const [referenceLinesOn, setReferenceLinesOn] = useState(savedPrefs.referenceLines ?? false);
 	// Which measurement tool (or the magnify loupe) owns the primary mouse button
 	// (null = navigation/crosshair).
 	const [activeMeasureTool, setActiveMeasureTool] = useState<PrimaryMouseToolName | null>(null);
@@ -893,7 +980,7 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 	// dialed in before hitting play; changing it while already playing restarts the clip
 	// at the new rate instead of waiting for a stop/start.
 	const [cinePlaying, setCinePlaying] = useState(false);
-	const [cineFps, setCineFps] = useState(12);
+	const [cineFps, setCineFps] = useState(savedPrefs.cineFps ?? 12);
 	// Mask editing: right-side panel + which brush (paint/erase) owns the mouse.
 	const [editMode, setEditMode] = useState<MaskEditMode>(null);
 	const [brushPreviewActive, setBrushPreviewActive] = useState(false);
@@ -930,11 +1017,13 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 	  };
 
 	
-	const handleDiameterChange = (mm: number) => {
+	// Stable identity: it feeds useKeyboardShortcuts' keydown effect, so a fresh
+	// closure per render would rebind the window listener on every render.
+	const handleDiameterChange = useCallback((mm: number) => {
 	  setDiameterMm(mm);
 	  setMaskBrushSize(mm);
-	};
-	const [diameterMm, setDiameterMm] = useState(10);
+	}, []);
+	const [diameterMm, setDiameterMm] = useState(savedPrefs.brushDiameterMm ?? 10);
 	const [scissorsOptions, setScissorsOptions] = useState<ScissorsOptions>({
 		operation: "eraseInside",
 		magnetEnabled: true,
@@ -944,7 +1033,6 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 	const [levelTraceTolerance, setLevelTraceTolerance] = useState(50);
 	const [levelTraceOperation, setLevelTraceOperation] = useState<LevelTraceOperation>("fillInside");
 	const [segmentColorsHex, setSegmentColorsHex] = useState<Record<number, string>>({});
-	const [segmentVisibility, setSegmentVisibility] = useState<Record<number, boolean>>({});
 	// "Show only target class's mask" toggle state — on by default. See the
 	// isolation effect below for how this actually filters visibility.
 	const [showOnlyTargetMask, setShowOnlyTargetMask] = useState(true);
@@ -1001,30 +1089,34 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 		setActiveSegmentState(id);
 		if (id != null) jumpCrosshairToSegmentCentroid(id);
 	};
+	// The ribbon's structure picker can land on either kind of row, so it has
+	// to route: a catalog organ goes through handleSelectCatalogOrgan (which
+	// keeps activeSegment in lockstep), a custom class through the same
+	// select + jump path the popup's own rows use.
+	const handleSelectStructure = (id: number | null) => {
+		if (id != null && id <= segmentation_categories.length) { handleSelectCatalogOrgan(id); return; }
+		setActiveSegmentState(id);
+		setActiveCatalogOrganId(null);
+		if (id != null) jumpCrosshairToSegmentCentroid(id);
+	};
 	const handleRenameSegment = (id: number, name: string): boolean => {
+		if (!name.trim() || name.length > 128) return false;
 		const dup = checkBoxData.some((s) => s.id !== id && s.label.toLowerCase() === name.toLowerCase());
 		if (dup) return false;
+		setSavedStructureName(id, name);
+		markEdited();
 		setCheckBoxData((prev) => prev.map((s) => (s.id === id ? { ...s, label: name } : s)));
 		return true;
 	};
 
 	const handleSegmentColorChange = (id: number, hex: string) => {
+	const structure = checkBoxData.find(item => item.id === id);
+	if (structure) setSavedStructureName(id, structure.label);
+	markEdited();
 	setSegmentColorsHex((prev) => ({ ...prev, [id]: hex }));
 	registerNewSegmentColor(id, hexToColor(hex));
 	};
 
-	const handleToggleSegmentVisibility = (id: number) => {
-	track("viewer_toggle_organ");
-	setSegmentVisibility((prev) => {
-		const next = { ...prev, [id]: prev[id] === false ? true : false };
-		setCheckState((cs) => {
-		const arr = [...cs];
-		arr[id] = next[id] !== false;
-		return arr;
-		});
-		return next;
-	});
-	};
 	const hasAnySegments = checkBoxData.length > 0;
 	useEffect(() => {
 		// Catalog organs are already part of checkBoxData at load, so every
@@ -1048,11 +1140,11 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 	// present in the 3D render, masking scopes, islands, etc) even though the
 	// row disappears from the popup.
 	const r = deleteSegmentEverywhere(id);
+	setSavedStructureName(id, null);
 	if (r) sessionRef.current?.log("edit", `Deleted segment (${r.changedVoxels.toLocaleString()} vox)`, 2000);
 	setCheckBoxData((prev) => prev.filter((s) => s.id !== id));
 	setCheckState((prev) => { const n = [...prev]; n[id] = false; return n; });
 	setSegmentColorsHex((prev) => { const { [id]: _drop, ...rest } = prev; return rest; });
-	setSegmentVisibility((prev) => { const { [id]: _drop, ...rest } = prev; return rest; });
 	// Deleting a class should always leave nothing targeted — not fall back
 	// to auto-picking another remaining class as the new target — so the
 	// person has to deliberately pick their next target rather than
@@ -1222,6 +1314,7 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 					onOperationChange={setLevelTraceOperation}
 					toleranceHu={levelTraceTolerance}
 					onToleranceChange={setLevelTraceTolerance}
+					{...(intensityRange ? { unit: "", min: 1, max: Math.max(2, Math.round((intensityRange.max - intensityRange.min) * 0.25)), step: 1 } : {})}
 					onCloseSettings={onCloseSettings}
 				/>
 			);
@@ -1418,6 +1511,7 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 	// Progressive resolution: after the fast low-res load, the full-res CT streams in
 	// the background and hot-swaps in place (no reload). idle → streaming → done/failed.
 	const [enhance, setEnhance] = useState<{ state: "idle" | "streaming" | "done" | "failed"; pct: number | null }>({ state: "idle", pct: null });
+	const hdReady = isHd || enhance.state === "done";
 
 	// True from the moment the Annotate button is clicked with HD not yet
 	// ready until the HD upgrade (runEnhance) resolves one way or the
@@ -1434,34 +1528,192 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 	// hdReady logic gating the Annotate button, not a separate guess. Placed
 	// after `enhance` is declared above since both read enhance.state.
 	const [promptToolBusy, setPromptToolBusy] = useState(false);
+	const [aiNegative, setAiNegative] = useState(false);
+	// Power-user shortcut (spec §5): holding Shift temporarily flips polarity
+	// without changing the stored value, so releasing it puts the toggle back
+	// where the user left it. Tracked here rather than in the ribbon because
+	// THIS is where the value the prompt tools actually read lives.
+	const [shiftHeld, setShiftHeld] = useState(false);
+	useEffect(() => {
+		const isTyping = (t: EventTarget | null) => (
+			t instanceof HTMLElement && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)
+		);
+		const down = (e: KeyboardEvent) => { if (e.key === "Shift" && !isTyping(e.target)) setShiftHeld(true); };
+		const up = (e: KeyboardEvent) => { if (e.key === "Shift") setShiftHeld(false); };
+		// A window that loses focus mid-hold never sees the keyup, which would
+		// otherwise leave polarity stuck in its flipped state.
+		const blur = () => setShiftHeld(false);
+		window.addEventListener("keydown", down);
+		window.addEventListener("keyup", up);
+		window.addEventListener("blur", blur);
+		return () => {
+			window.removeEventListener("keydown", down);
+			window.removeEventListener("keyup", up);
+			window.removeEventListener("blur", blur);
+		};
+	}, []);
+	const effectiveAiNegative = shiftHeld ? !aiNegative : aiNegative;
 	const pointSegment = useInteractivePromptTool({
 		enabled: activeToolbarTool === "pointSegment" && !promptToolBusy,
 		mode: "point",
 		apiBase: API_BASE,
-		caseId: pantsCase ?? null,
+		caseId: (isLocalNifti || isDicom) ? null : ((caseId || sessionId) ?? null),
 		activeSegmentIndex: activeSegment,
-		res: isHd || enhance.state === "done" ? "full" : "low",
+		res: hdReady ? "full" : "low",
+		includeInteraction: !effectiveAiNegative,
 		onLog: (detail) => sessionRef.current?.log("edit", detail, 2000),
 		onBusyChange: setPromptToolBusy,
-		// Single-shot tool, not equip-and-use like paint/erase — deselect
-		// (icon loses its active/white-background state) once a click
-		// actually produced a mask, instead of staying armed for repeated
-		// clicks the way the brush does.
-		onComplete: () => setActiveToolbarTool(null),
 	});
 	const boxSegment = useInteractivePromptTool({
 		enabled: activeToolbarTool === "boxSegment" && !promptToolBusy,
 		mode: "box",
 		apiBase: API_BASE,
-		caseId: pantsCase ?? null,
+		caseId: (isLocalNifti || isDicom) ? null : ((caseId || sessionId) ?? null),
 		activeSegmentIndex: activeSegment,
-		res: isHd || enhance.state === "done" ? "full" : "low",
+		res: hdReady ? "full" : "low",
+		includeInteraction: !effectiveAiNegative,
 		onLog: (detail) => sessionRef.current?.log("edit", detail, 2000),
 		onBusyChange: setPromptToolBusy,
-		onComplete: () => setActiveToolbarTool(null),
+	});
+	const lassoSegment = useInteractivePromptTool({
+		enabled: activeToolbarTool === "lassoSegment" && !promptToolBusy,
+		mode: "lasso",
+		apiBase: API_BASE,
+		caseId: (isLocalNifti || isDicom) ? null : ((caseId || sessionId) ?? null),
+		activeSegmentIndex: activeSegment,
+		res: hdReady ? "full" : "low",
+		includeInteraction: !effectiveAiNegative,
+		onLog: (detail) => sessionRef.current?.log("edit", detail, 2000),
+		onBusyChange: setPromptToolBusy,
+	});
+	const scribbleSegment = useInteractivePromptTool({
+		enabled: activeToolbarTool === "scribbleSegment" && !promptToolBusy,
+		mode: "scribble",
+		apiBase: API_BASE,
+		caseId: (isLocalNifti || isDicom) ? null : ((caseId || sessionId) ?? null),
+		activeSegmentIndex: activeSegment,
+		res: hdReady ? "full" : "low",
+		includeInteraction: !effectiveAiNegative,
+		onLog: (detail) => sessionRef.current?.log("edit", detail, 2000),
+		onBusyChange: setPromptToolBusy,
 	});
 
+	// ── Sticky AI prompt tools: Esc-to-cancel + status auto-dismiss ──────────
+	// The four AI prompt tools (point/box/lasso/scribble) are now equip-and-use
+	// like paint/erase: they stay armed across annotations until the user
+	// explicitly cancels (Esc / ✕ button / picking another tool) instead of
+	// self-deselecting after every successful click. Pure UX layer — the
+	// prompt payload, backend session and mask-painting behaviour are untouched.
+	const AI_PROMPT_TOOLS = [pointSegment, boxSegment, lassoSegment, scribbleSegment] as const;
+	const aiToolActive = activeToolbarTool != null && ["pointSegment", "boxSegment", "lassoSegment", "scribbleSegment"].includes(activeToolbarTool);
+	// Success status auto-clears shortly after the result lands (the mask itself
+	// stays painted — this only fades the toast). Errors stay up in their modal
+	// until acknowledged.
+	const anyPromptSuccess = AI_PROMPT_TOOLS.some((s) => s.status === "success");
+	useEffect(() => {
+		if (!anyPromptSuccess) return;
+		const t = window.setTimeout(() => AI_PROMPT_TOOLS.forEach((s) => s.dismissStatus()), 1800);
+		return () => window.clearTimeout(t);
+	}, [anyPromptSuccess]);
+	// Esc cancels an armed AI prompt tool (and any in-flight drawing outline);
+	// it does NOT touch a running inference. Toolbar chrome (flyouts, guided
+	// flows, rename inputs, AI sidebar…) installs their own Escape handlers —
+	// ignore Escape events consumed by focused UI (inputs/textareas/contentEditable)
+	// and skip entirely while the busy overlay is up.
+	useEffect(() => {
+		if (!aiToolActive || promptToolBusy) return;
+		const onKey = (e: KeyboardEvent) => {
+			if (e.key !== "Escape") return;
+			const el = e.target as HTMLElement | null;
+			if (el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.isContentEditable)) return;
+			if (e.defaultPrevented) return;
+			e.preventDefault();
+			AI_PROMPT_TOOLS.forEach((s) => s.cancel());
+			setActiveToolbarTool(null);
+		};
+		window.addEventListener("keydown", onKey);
+		return () => window.removeEventListener("keydown", onKey);
+	}, [aiToolActive, promptToolBusy]);
+	// Cancel any half-drawn box/lasso/scribble outline when the tool is
+	// deselected by any other means (✕ button, picking another tool, class
+	// switch, toolbar closing).
+	useEffect(() => {
+		if (aiToolActive) return;
+		AI_PROMPT_TOOLS.forEach((s) => s.cancel());
+	}, [aiToolActive]);
+	// ✕ button in the ribbon — same effect as the Esc handler above.
+	const handleAiToolCancel = useCallback(() => {
+		AI_PROMPT_TOOLS.forEach((s) => s.cancel());
+		setActiveToolbarTool(null);
+	}, []);
+	// Stop an in-flight run. This aborts the request itself (the prompt hooks
+	// hand their AbortSignal down to the fetch, and the mask is never written),
+	// rather than only stopping us waiting for it — the difference between a
+	// cancelled click and a mask that lands ten seconds after you pressed Stop.
+	// The armed tool deliberately stays armed: Stop means "not that spot", not
+	// "put the tool down", so the next click goes straight out.
+	const handleAiAbort = useCallback(() => {
+		AI_PROMPT_TOOLS.forEach((s) => s.cancel());
+	}, []);
+	const handleRefineWithModel = useCallback(async (signal: AbortSignal) => {
+		const targetCase = caseId || sessionId;
+		if (promptToolBusy) throw new Error("The model is already working on another interaction.");
+		if (activeSegment == null) throw new Error("Pick a structure to refine first.");
+		if (isLocalNifti || isDicom || !targetCase) {
+			throw new Error("Refine with model is available for cases loaded from the dataset.");
+		}
+		setPromptToolBusy(true);
+		try {
+			const changed = await refineClassWithModel(
+				API_BASE, targetCase, activeSegment, hdReady ? "full" : "low", signal,
+			);
+			if (changed > 0) {
+				sessionRef.current?.log("edit", `Refined selected structure with nnInteractive (${changed.toLocaleString()} voxels)`, 2000);
+			}
+			return changed;
+		} finally {
+			setPromptToolBusy(false);
+		}
+	}, [caseId, sessionId, promptToolBusy, activeSegment, isLocalNifti, isDicom, hdReady]);
+	// Esc while a run is up stops the run. The handler above deliberately stands
+	// down while `promptToolBusy` (it must not deselect the tool mid-request),
+	// which used to leave that whole window with no keyboard way out at all.
+	useEffect(() => {
+		if (!promptToolBusy) return;
+		const onKey = (e: KeyboardEvent) => {
+			if (e.key !== "Escape" || e.defaultPrevented) return;
+			const el = e.target as HTMLElement | null;
+			if (el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.isContentEditable)) return;
+			e.preventDefault();
+			handleAiAbort();
+		};
+		window.addEventListener("keydown", onKey);
+		return () => window.removeEventListener("keydown", onKey);
+	}, [promptToolBusy, handleAiAbort]);
+	// §11 keyboard shortcuts — P/B/L/S equip the matching AI prompt tool
+	// (re-press deselects, mirroring the measurement-tool keys' toggle),
+	// X flips prompt polarity. Only reached while the annotation ribbon is
+	// open and no inference is in flight (scoped in useKeyboardShortcuts);
+	// guards here mirror handleToolbarToolChange so keys and clicks behave
+	// identically. Kept as stable useCallbacks — they feed a window-level
+	// keydown effect that re-binds whenever they change identity.
+	const handleAiToolKey = useCallback((key: "p" | "b" | "s") => {
+		// Same gate as the ribbon clicks (hasActiveTarget, declared later, is
+		// exactly `activeSegment != null`).
+		if (!viewerReady || activeSegment == null) return;
+		const tool: PrimaryEditTool = key === "p" ? "pointSegment" : key === "b" ? "boxSegment" : "scribbleSegment";
+		setActiveToolbarTool((prev) => (prev === tool ? null : tool));
+		// AI prompt tools take the mouse back from brush modes; TOOLBAR_TO_EDIT_MODE
+		// has no entry for them, so this is always null for this key family.
+		setEditMode(null);
+	}, [viewerReady, activeSegment]);
+	const handleToggleAiNegative = useCallback(() => {
+		setAiNegative((v) => !v);
+	}, []);
+
 	const enhanceStartedRef = useRef(false);
+	const enhanceGenerationRef = useRef(0);
+	const [enhanceSettling, setEnhanceSettling] = useState(false);
 	// Live mirrors so the async swap re-applies the *current* window/visibility, not
 	// the values captured when the stream started.
 	const windowRef = useRef({ w: windowWidth, c: windowCenter });
@@ -1492,19 +1744,20 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 		// silently leaving whatever was isolated before (or hiding
 		// everything) both read as the mask having vanished for no reason.
 		if (isolationTargetKey == null) {
-			setCheckState((prev) => prev.map(() => true));
+			setCheckState((prev) => prev.map((_, id) => !HIDDEN_BY_DEFAULT_IDS.has(id)));
 			return;
 		}
 		if (showOnlyTargetMask) {
 			setCheckState((prev) => prev.map((_, id) => id === isolationTargetKey));
 		} else {
-			setCheckState((prev) => prev.map(() => true));
+			setCheckState((prev) => prev.map((_, id) => !HIDDEN_BY_DEFAULT_IDS.has(id)));
 		}
 	}, [showOnlyTargetMask, isolationTargetKey]);
 	// 3D pane rendering mode: organ meshes (dataset cases) or shaded GPU volume
 	// rendering of the CT itself (the only 3D option for local DICOM).
-	const [threeDMode, setThreeDMode] = useState<"mesh" | "volume">(isLocal ? "volume" : "mesh");
+	const [threeDMode, setThreeDMode] = useState<"mesh" | "volume">(noSeg ? "volume" : "mesh");
 	const [volumePreset, setVolumePreset] = useState<string>(VOLUME_3D_PRESETS[0].name);
+	const volumePresetModalityRef = useRef<string | undefined>(undefined);
 	// CT presets by default; swapped for the MR set when a local DICOM turns out to be MR.
 	const [volume3DPresets, setVolume3DPresets] = useState<readonly { name: string; label: string }[]>(VOLUME_3D_PRESETS);
 	const [volume3DFailed, setVolume3DFailed] = useState(false);
@@ -1516,10 +1769,44 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 	const windowFlyout = useToolbarFlyout(); // CT window presets (stays open — a config panel)
 	const adjustFlyout = useToolbarFlyout(); // fill/border/brightness/contrast/zoom sliders + center/reset (stays open)
 	const measureFlyout = useToolbarFlyout(); // measurement tools + magnify loupe
-	const viewFlyout = useToolbarFlyout(); // hover-identify, reference lines, flip, rotate
+	const viewFlyout = useToolbarFlyout(); // hover-identify, reference lines, flip
 	const cineFlyout = useToolbarFlyout(); // play/pause + FPS (stays open — a live mini-panel, not a pick-and-dismiss menu)
 	const captureFlyout = useToolbarFlyout(); // snapshot, reading session, share link
 	const panelsFlyout = useToolbarFlyout(); // organs, organ stats, case metadata, measurements list
+	useEffect(() => {
+		const disarmOnEscape = (event: KeyboardEvent) => {
+			if (event.key !== "Escape" || escapeWasUsed(event)) return;
+			const target = event.target as HTMLElement | null;
+			if (target?.isContentEditable) return;
+			if (target instanceof HTMLInputElement && !NON_TEXT_INPUT_TYPES.has(target.type)) return;
+			if (target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement) return;
+			if (cancelMeasurementInProgress()) {
+				event.preventDefault();
+				event.stopImmediatePropagation();
+				return;
+			}
+			setActiveMeasureTool(null);
+			setEditMode(null);
+			setActiveToolbarTool(null);
+			setCrosshairToolActive(true);
+		};
+		window.addEventListener("keydown", disarmOnEscape);
+		return () => window.removeEventListener("keydown", disarmOnEscape);
+	}, []);
+	useEffect(() => {
+		const flyouts = [layoutFlyout, windowFlyout, adjustFlyout, measureFlyout, viewFlyout, cineFlyout, captureFlyout, panelsFlyout];
+		if (!flyouts.some((flyout) => flyout.open)) return;
+		const dismiss = (event: KeyboardEvent) => {
+			if (event.key !== "Escape") return;
+			event.preventDefault();
+			event.stopImmediatePropagation();
+			const opened = flyouts.filter((flyout) => flyout.open);
+			opened.forEach((flyout) => flyout.close());
+			opened.at(-1)?.btnRef.current?.focus();
+		};
+		document.addEventListener("keydown", dismiss, true);
+		return () => document.removeEventListener("keydown", dismiss, true);
+	}, [layoutFlyout, windowFlyout, adjustFlyout, measureFlyout, viewFlyout, cineFlyout, captureFlyout, panelsFlyout]);
 
 	// Reading session (voice-assisted case review). The ref mirrors the state so event
 	// handlers and Cornerstone subscriptions can log without re-subscribing on start/stop.
@@ -1527,7 +1814,9 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 	const [readingSession, setReadingSession] = useState<ReadingSession | null>(null);
 	const [sessionStarting, setSessionStarting] = useState(false);
 	const [sessionResult, setSessionResult] = useState<SessionResult | null>(null);
+	const [sessionSaved, setSessionSaved] = useState(false);
 	const [sessionMeasurements, setSessionMeasurements] = useState<ReportMeasurement[]>([]);
+	const [measurementCount, setMeasurementCount] = useState(() => getMeasurementSummaries().length);
 	// Friendly name shown in the toolbar in place of the raw session UUID. Reads
 	// from the SAME localStorage record the Upload page's "Completed Uploads"
 	// list renders and renames, so the two are always in sync by construction
@@ -1549,7 +1838,7 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 		setScanLabel(match?.label ?? null);
 		setRenamingScan(false);
 	};
-	const [showMeasurePanel, setShowMeasurePanel] = useState(false);
+	const [showMeasurePanel, setShowMeasurePanel] = useState(savedPrefs.panels?.measurements ?? false);
 	const [showLiveRoomCreate, setShowLiveRoomCreate] = useState(false);
 	const [challengeMeasurements, setChallengeMeasurements] = useState<MeasurementSummary[]>([]);
 	const [liveRoomDockOpen, setLiveRoomDockOpen] = useState(Boolean(liveRoom));
@@ -1575,7 +1864,7 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 	// state is applied exactly once after the volume finishes loading.
 	const [shareCopied, setShareCopied] = useState(false);
 	const shareStateAppliedRef = useRef(false);
-	const [viewMode, setViewMode] = useState<ViewMode>("mpr");
+	const [viewMode, setViewMode] = useState<ViewMode>(savedPrefs.layout?.viewMode ?? "mpr");
 	const focusedPane = useFocusedPane({
 		viewMode,
 		referenceLinesOn,
@@ -1584,8 +1873,42 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 
 	// Which pane gets the lion's share of the grid while in "mpr" view — no-op in the
 	// single-view / 3d-fullscreen modes, which already give one pane 100% of the stage.
-	const [layoutPreset, setLayoutPreset] = useState<LayoutPreset>("grid");
-	const [activePreset, setActivePreset] = useState<string>("Soft Tissue");
+	const [layoutPreset, setLayoutPreset] = useState<LayoutPreset>(savedPrefs.layout?.preset ?? "grid");
+	const [activePreset, setActivePreset] = useState<string>(savedPrefs.window?.preset ?? "Soft Tissue");
+	// CT or MRI for the scan on screen. MRI voxels are scanner units, so it gets windows and slider
+	// ranges taken from the scan itself instead of the fixed Hounsfield presets.
+	const [scanModality, setScanModality] = useState<ScanModality>("CT");
+	const [scanDetected, setScanDetected] = useState(false);
+	const [mrPresets, setMrPresets] = useState<MrWindowPreset[]>([]);
+	const [intensityRange, setIntensityRange] = useState<{ min: number; max: number } | null>(null);
+	const isUserScan = isLocalNifti || (Boolean(sessionId) && !pantsCase && !isReconstruction);
+	const applyScanConfig = useCallback((modality: ScanModality, analysis: ScanAnalysis | null): { width: number; center: number } => {
+		setScanModality(modality);
+		setScanDetected(true);
+		const nextPresets = modality === "MR" ? VOLUME_3D_PRESETS_MR : VOLUME_3D_PRESETS;
+		setVolume3DPresets(nextPresets);
+		if (volumePresetModalityRef.current !== modality) {
+			setVolumePreset(nextPresets[0].name);
+			volumePresetModalityRef.current = modality;
+		}
+		if (modality === "MR" && analysis) {
+			const presets = mrWindowPresets(analysis);
+			setMrPresets(presets);
+			setIntensityRange({ min: analysis.min, max: analysis.max });
+			setLevelTraceTolerance(Math.max(1, Math.round((analysis.p995 - analysis.p2) * 0.05)));
+			setWindowWidth(presets[0].width);
+			setWindowCenter(presets[0].center);
+			setActivePreset(presets[0].name);
+			return { width: presets[0].width, center: presets[0].center };
+		}
+		setMrPresets([]);
+		setIntensityRange(null);
+		setLevelTraceTolerance(50);
+		setActivePreset("Soft Tissue");
+		setWindowWidth(400);
+		setWindowCenter(40);
+		return { width: 400, center: 40 };
+	}, []);
 	const [_tooltip, setToolTip] = useState({
 		visible: false,
 		x: 0,
@@ -1593,31 +1916,44 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 		text: "",
 	});
 
-	// On by default: hovering an organ names it without having to find and
-	// enable the tool first. The View menu item still toggles it off.
-	const [hoverIdentifyEnabled, setHoverIdentifyEnabled] = useState(true);
-
-	// The viewer fills the window itself and every pane handles its own wheel
-	// (slice scroll), so the page must never scroll underneath it. Without this,
-	// a wheel tick the pane doesn't consume (end of the stack, over the 3D pane,
-	// a toolbar) scrolls the whole window and the layout visibly jumps.
+	const [hoverIdentifyEnabled, setHoverIdentifyEnabled] = useState(savedPrefs.hoverIdentify ?? false);
+	// --- Persist the readout preferences ----------------------------------
+	// Debounced, because window/level and cine fps change on every drag frame and
+	// localStorage writes are synchronous. Skipped in a live room / challenge,
+	// where the session — not this reader — dictates the view: a quiz run
+	// shouldn't overwrite the setup they keep for their own cases. 400 ms is
+	// short enough that closing the tab right after an adjustment still saves.
 	useEffect(() => {
-		const html = document.documentElement;
-		const body = document.body;
-		const prev = {
-			htmlOverflow: html.style.overflow,
-			bodyOverflow: body.style.overflow,
-			htmlOverscroll: html.style.overscrollBehavior,
-		};
-		html.style.overflow = "hidden";
-		body.style.overflow = "hidden";
-		html.style.overscrollBehavior = "none";
-		return () => {
-			html.style.overflow = prev.htmlOverflow;
-			body.style.overflow = prev.bodyOverflow;
-			html.style.overscrollBehavior = prev.htmlOverscroll;
-		};
-	}, []);
+		if (isLiveRoom || isSoloChallenge || isQuizPractice) return;
+		const timer = setTimeout(() => {
+			saveViewerPrefs({
+				hoverIdentify: hoverIdentifyEnabled,
+				referenceLines: referenceLinesOn,
+				cineFps,
+				brushDiameterMm: diameterMm,
+				panels: { stats: showStats, metadata: showMetadata, measurements: showMeasurePanel },
+				window: { preset: activePreset, width: windowWidth, center: windowCenter },
+				layout: { viewMode, preset: layoutPreset },
+			});
+		}, 400);
+		return () => clearTimeout(timer);
+	}, [
+		isLiveRoom,
+		isSoloChallenge,
+		isQuizPractice,
+		hoverIdentifyEnabled,
+		referenceLinesOn,
+		cineFps,
+		diameterMm,
+		showStats,
+		showMetadata,
+		showMeasurePanel,
+		activePreset,
+		windowWidth,
+		windowCenter,
+		viewMode,
+		layoutPreset,
+	]);
 	const [hoverOrganTip, setHoverOrganTip] = useState({
 		visible: false,
 		x: 0,
@@ -1626,6 +1962,36 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 		color: "transparent",
 	});
 	const hasActiveTarget = activeSegment != null;
+
+	// --- Annotation ribbon state machine: "does this structure have a mask?" --
+	// One of the three inputs the ribbon's state machine reads (see
+	// components/viewer/annotationToolbarState.ts) — it's what decides whether
+	// the AI slot reads "Start segmentation" or "Refine", and whether the
+	// ribbon exposes Edit/Undo/Save at all.
+	//
+	// Sampled once per target change (a catalog organ may already be segmented
+	// in the case), then latched true the moment any edit lands on that target.
+	// Deliberately not a per-render presence scan: walking every voxel of the
+	// mask is far too expensive to repeat on each frame, let alone on each
+	// pointer-move event a single brush stroke emits.
+	const [targetHadSegmentationOnSelect, setTargetHadSegmentationOnSelect] = useState(false);
+	useEffect(() => {
+		if (activeSegment == null || !hasSegmentationVolume()) {
+			setTargetHadSegmentationOnSelect(false);
+			return;
+		}
+		setTargetHadSegmentationOnSelect(isSegmentPresent(activeSegment));
+	}, [activeSegment, viewerReady, volumeId]);
+	const [targetEditedSinceSelect, setTargetEditedSinceSelect] = useState(false);
+	useEffect(() => {
+		setTargetEditedSinceSelect(false);
+		if (activeSegment == null) return;
+		return subscribeToSegmentationEdits((detail) => {
+			if ((detail?.segmentIndex ?? activeSegment) === activeSegment) setTargetEditedSinceSelect(true);
+		});
+	}, [activeSegment]);
+	const hasTargetSegmentation = targetHadSegmentationOnSelect || targetEditedSinceSelect;
+
 
 	useEffect(() => {
 		if (!hasActiveTarget && activeToolbarTool) {
@@ -1641,10 +2007,10 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 		if (editMode === "brush" || editMode === "eraser") {
 			setActiveMeasurementTool(null);
 			setActiveMaskEditTool(editMode === "brush" ? EDIT_BRUSH : EDIT_ERASER);
-		} else if (editMode === "smartfill" || activeToolbarTool === "pointSegment" || activeToolbarTool === "boxSegment") {
+		} else if (editMode === "smartfill" || activeToolbarTool === "pointSegment" || activeToolbarTool === "boxSegment" || activeToolbarTool === "lassoSegment" || activeToolbarTool === "scribbleSegment") {
 			setActiveMeasurementTool(null);
 			setActiveMaskEditTool(null);
-			toggleCrosshairTool(false);
+			releasePrimaryMouseTools();
 		} else if (activeMeasureTool) {
 			setActiveMaskEditTool(null);
 			setActiveMeasurementTool(activeMeasureTool);
@@ -1843,6 +2209,7 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 		if (sessionRef.current || sessionStarting) return;
 		setSessionStarting(true);
 		try {
+			setSessionSaved(false);
 			const session = await ReadingSession.start(String(caseId));
 			sessionRef.current = session;
 			setReadingSession(session);
@@ -1870,6 +2237,7 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 		}));
 		const result = await session.stop();
 		setSessionMeasurements(measurements);
+		setSessionSaved(false);
 		setSessionResult(result);
 	};
 
@@ -1888,6 +2256,7 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 	const setSoloChallengeMeasurement = soloChallenge?.setMeasurement;
 	useEffect(() => {
 		const unsubscribe = subscribeToMeasurementChanges((kind, m) => {
+			setMeasurementCount(getMeasurementSummaries().length);
 			if (isSoloChallenge) {
 				const summaries = getMeasurementSummaries();
 				setChallengeMeasurements(summaries);
@@ -1922,18 +2291,34 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 		return unsubscribe;
 	}, [takeSnapshot, liveRoomConnected, sendLiveRoomDurable, isSoloChallenge, setSoloChallengeMeasurement]);
 
+	const [challengeRetryTick, setChallengeRetryTick] = useState(0);
+	const challengeRetryCountRef = useRef(0);
+	const challengeRetryTimerRef = useRef<number | undefined>(undefined);
+	const challengeResultRef = useRef(soloChallenge?.result);
+	const challengeMountedRef = useRef(true);
+	challengeResultRef.current = soloChallenge?.result;
+	useEffect(() => { challengeMountedRef.current = true; return () => { challengeMountedRef.current = false; window.clearTimeout(challengeRetryTimerRef.current); }; }, []);
 	useEffect(() => {
-		if (!soloChallenge || soloChallenge.result || soloChallenge.remainingSeconds > 0) return;
-		if (challengeTimedOutRef.current) return;
+		if (!soloChallenge || soloChallenge.result || soloChallenge.remainingSeconds > 0 || challengeTimedOutRef.current) return;
 		challengeTimedOutRef.current = true;
-		void soloChallenge.submit(serializedChallengeMeasurement, true);
-	}, [soloChallenge, soloChallenge?.remainingSeconds, soloChallenge?.result, serializedChallengeMeasurement]);
+		void Promise.resolve(soloChallenge.submit(serializedChallengeMeasurement, true)).finally(() => {
+			if (!challengeMountedRef.current || challengeResultRef.current || challengeRetryCountRef.current >= 5) return;
+			const delay = Math.min(30000, 3000 * 2 ** challengeRetryCountRef.current++);
+			challengeRetryTimerRef.current = window.setTimeout(() => { challengeTimedOutRef.current = false; setChallengeRetryTick((n) => n + 1); }, delay);
+		});
+	}, [soloChallenge, soloChallenge?.remainingSeconds, soloChallenge?.result, serializedChallengeMeasurement, challengeRetryTick]);
 
+	const hasChallengeResult = Boolean(soloChallenge?.result);
+	const revealedLabel = soloChallenge?.result?.ground_truth.segmentation_label;
+	const revealedMeshOrganId = soloChallenge?.result?.ground_truth.mesh_organ_id;
+	const [revealStart, revealEnd] = soloChallenge?.result?.ground_truth.reference_measurement_lps ?? [];
+	const hasRevealCenter = revealStart?.length === 3 && revealEnd?.length === 3;
+	const revealCenterX = hasRevealCenter ? (revealStart[0] + revealEnd[0]) / 2 : undefined;
+	const revealCenterY = hasRevealCenter ? (revealStart[1] + revealEnd[1]) / 2 : undefined;
+	const revealCenterZ = hasRevealCenter ? (revealStart[2] + revealEnd[2]) / 2 : undefined;
 	useEffect(() => {
 		if (!isSoloChallenge || !viewerReady || checkBoxData.length === 0) return;
 		const visible = [true, ...checkBoxData.map(() => false)];
-		const revealedLabel = soloChallenge?.result?.ground_truth.segmentation_label;
-		const meshOrganId = soloChallenge?.result?.ground_truth.mesh_organ_id;
 		if (revealedLabel && revealedLabel < visible.length) {
 			visible[revealedLabel] = true;
 			const revealColor: Color = [239, 68, 68, 255];
@@ -1941,26 +2326,21 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 			setLabelColorMap((current) => ({
 				...current,
 				[revealedLabel]: revealColor,
-				...(meshOrganId ? { [meshOrganId]: revealColor } : {}),
+				...(revealedMeshOrganId ? { [revealedMeshOrganId]: revealColor } : {}),
 			}));
 		}
 		setCheckState(visible);
 		setVisibilities(visible);
-		if (soloChallenge?.result) {
+		if (hasChallengeResult) {
 			setOpacityValue(76);
 			setFillOpacity(0.76);
-			const [start, end] = soloChallenge.result.ground_truth.reference_measurement_lps;
-			if (start?.length === 3 && end?.length === 3) {
-				const center: [number, number, number] = [
-					(start[0] + end[0]) / 2,
-					(start[1] + end[1]) / 2,
-					(start[2] + end[2]) / 2,
-				];
+			if (revealCenterX !== undefined && revealCenterY !== undefined && revealCenterZ !== undefined) {
+				const center: [number, number, number] = [revealCenterX, revealCenterY, revealCenterZ];
 				moveCornerstoneCrosshairToMm(center);
 				setCrosshairMm(center);
 			}
 		}
-	}, [isSoloChallenge, soloChallenge?.result, viewerReady, checkBoxData]);
+	}, [isSoloChallenge, hasChallengeResult, revealedLabel, revealedMeshOrganId, revealCenterX, revealCenterY, revealCenterZ, viewerReady, checkBoxData]);
 
 	// Quiz questions share only the server-authored viewer cue. Student navigation
 	// remains local; masks and measurements stay hidden until the final reveal.
@@ -2073,6 +2453,108 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 		viewerReady,
 		checkBoxData,
 	]);
+
+	// -----------------------------------------------------------------------
+	// Auto-save segmentation
+	// -----------------------------------------------------------------------
+	const previousSegmentRef = useRef<number | null>(null);
+	// A dataset scan (PanTS, CancerVerse, AbdomenAtlas) has ONE version for everybody and nobody keeps a private
+	// copy on the server. Everyone can "Save to computer" (a NIfTI file); approved annotators can also
+	// "Save to JHU server", which replaces what every visitor sees.
+	const sharedSaveClearsOnlyRef = useRef(false);
+	const isDatasetScan = !sessionId && !isLocalNifti && !isDicom && !isReconstruction && !isLiveRoom
+		&& !isSoloChallenge && !isQuizPractice && /^(\d+|PanTS_?\d+|CV_?\d+|BDMAP_?\d+)$/i.test(String(caseId));
+	const saveOperation = useCallback(async () => {
+		const targetId = caseId || sessionId;
+		if (isDatasetScan) {
+			// "Save to computer". The shared save runs this too, only to clear the unsaved state: no download then.
+			if (sharedSaveClearsOnlyRef.current) return;
+			const exported = getSegmentationExport();
+			if (!exported) throw new Error("No segmentation volume loaded or scalar data is unavailable.");
+			downloadBytes(await labelmapToNiftiGz(exported, exported.data), segmentationFileName(caseId));
+			sessionRef.current?.log("edit", "Saved segmentation to this computer", 2000);
+			return;
+		}
+		if (!targetId || isLocalNifti || isDicom || isReconstruction || isLiveRoom || isSoloChallenge || isQuizPractice || enhanceSettling || enhance.state === "failed") return;
+		try {
+			const res = await saveSegmentation(API_BASE, targetId, hdReady ? "full" : "low", ownerId);
+			sessionRef.current?.log("edit", `Saved segmentation (${res.labelled_voxels} voxels)`, 2000);
+		} catch (e) {
+			console.error("Save failed", e);
+			sessionRef.current?.log("edit", `Save failed: ${e instanceof Error ? e.message : "Unknown error"}`, 2000);
+			throw e;
+		}
+	}, [caseId, sessionId, hdReady, isDatasetScan, isLocalNifti, isDicom, isReconstruction, isLiveRoom, isSoloChallenge, isQuizPractice, ownerId, enhanceSettling, enhance.state]);
+	const { state: saveState, save: triggerSave, markEdited } = useSegmentationSave(
+		`${ownerId}:${caseId || sessionId}:${isLocalNifti}:${isDicom}:${isReconstruction}`, saveOperation,
+	);
+	// "Save to JHU server": approved annotators replace the version of a dataset scan that everyone sees.
+	// The server decides who is approved (can_override); the button only exists for them.
+	const sharedEligible = Boolean(ownerId) && isDatasetScan;
+	const [sharedStatus, setSharedStatus] = useState<SharedAnnotationStatus | null>(null);
+	const [sharedSave, setSharedSave] = useState<{ status: "idle" | "saving" | "saved" | "error"; error?: string }>({ status: "idle" });
+	useEffect(() => {
+		setSharedStatus(null);
+		setSharedSave({ status: "idle" });
+		if (!sharedEligible) return;
+		const controller = new AbortController();
+		fetchSharedAnnotationStatus(API_BASE, caseId, controller.signal)
+			.then(setSharedStatus)
+			.catch(() => { /* no button when the status cannot be read */ });
+		return () => controller.abort();
+	}, [sharedEligible, caseId, ownerId]);
+	const handleSharedSave = useCallback(async () => {
+		if (!sharedEligible || sharedSave.status === "saving") return;
+		const previous = sharedStatus?.exists
+			? ` It currently shows the version saved by ${sharedStatus.saved_by || "another annotator"}.`
+			: " It currently shows the original annotation.";
+		if (!window.confirm(`Replace the annotation of case ${caseId} for EVERYONE?${previous} The version you replace is kept on the server.`)) return;
+		setSharedSave({ status: "saving" });
+		try {
+			const res = await saveSharedSegmentation(API_BASE, caseId, hdReady ? "full" : "low", ownerId, sharedStatus?.revision ?? "none");
+			sessionRef.current?.log("edit", `Saved shared annotation (${res.labelled_voxels} voxels)`, 2000);
+			setSharedSave({ status: "saved" });
+			sharedSaveClearsOnlyRef.current = true; // what everyone sees is saved: nothing left to download
+			try { await triggerSave(); } finally { sharedSaveClearsOnlyRef.current = false; }
+			fetchSharedAnnotationStatus(API_BASE, caseId).then(setSharedStatus).catch(() => undefined);
+		} catch (e) {
+			const message = e instanceof Error ? e.message : "Shared save failed";
+			console.error("Shared save failed", e);
+			sessionRef.current?.log("edit", `Shared save failed: ${message}`, 2000);
+			setSharedSave({ status: "error", error: message });
+		}
+	}, [sharedEligible, sharedSave.status, sharedStatus, caseId, hdReady, ownerId, triggerSave]);
+	const isSaving = saveState.status === "saving";
+	useEffect(() => {
+		dropStaleGuardEntry();
+	}, []);
+	const hasUnsavedSession = readingSession !== null || (sessionResult !== null && !sessionSaved);
+	const editsKeptElsewhere = isLiveRoom || isQuizPractice || Boolean(soloChallenge?.result);
+	const hasUnsavedEdits = !editsKeptElsewhere && (
+		saveState.status === "dirty" || saveState.status === "error" ||
+		(measurementCount > 0 && !isSoloChallenge)
+	);
+	useEffect(() => {
+		if (!hasUnsavedSession && !hasUnsavedEdits) return;
+		return guardLeaving(
+			hasUnsavedSession
+				? "Leave this scan? Your reading session has not been saved and will be lost."
+				: "Leave this scan? Your edits and measurements have not been saved and will be lost."
+		);
+	}, [hasUnsavedSession, hasUnsavedEdits]);
+	useEffect(() => {
+		if (!viewerReady) return;
+		return subscribeToSegmentationEdits(markEdited);
+	}, [viewerReady, markEdited]);
+
+	useEffect(() => {
+		// Never automatically on a dataset scan: replacing what everyone sees needs a deliberate click and a confirmation.
+		if (!isDatasetScan && previousSegmentRef.current !== null && previousSegmentRef.current !== activeSegment && activeSegment !== null && (saveState.status === "dirty" || saveState.status === "error")) {
+			void triggerSave();
+		}
+		previousSegmentRef.current = activeSegment;
+	}, [activeSegment, triggerSave, saveState.status, isDatasetScan]);
+
 
 	// A solo attempt is tab-scoped and survives refresh. Once Cornerstone is ready,
 	// restore its saved marker and portable length annotation into the new viewports.
@@ -2230,10 +2712,10 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 		sessionRef.current?.log("view", `Flipped ${pane} horizontally`);
 	};
 
-	const handleRotate90Clockwise = () => {
+	const handleFlipVertical = () => {
 		const pane = focusedPane.getFocusedPane()
-		rotatePane90Clockwise(pane);
-		sessionRef.current?.log("view", `Rotated ${pane} 90° clockwise`);
+		flipPaneVertical(pane);
+		sessionRef.current?.log("view", `Flipped ${pane} vertically`);
 	};
 
 	// Reads cinePlaying directly rather than through setState's functional-updater form —
@@ -2263,11 +2745,20 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 		toggleCine,
 		setEditMode,
 		setActiveMeasureTool,
+		annotationRibbonOpen: showAnnotationToolbar,
+		promptToolBusy,
+		onAiToolKey: handleAiToolKey,
+		onToggleAiNegative: handleToggleAiNegative,
 		setCrosshairToolActive,
 		setShowStats,
 		setShowMetadata,
 		setShowAnnotationToolbar, // was setShowEditPanel
 		setShowMeasurePanel,
+		// Brush size comes from the page so the panel's slider and Shift+[ / ]
+		// can't drift apart (they used to be two independent values).
+		brushDiameterMm: diameterMm,
+		onBrushDiameterChange: handleDiameterChange,
+		onToggleHoverIdentify: () => setHoverIdentifyEnabled((v) => !v),
 		getFocusedPane: focusedPane.getFocusedPane,
 		sliceInfoRef,
 		editMode,
@@ -2276,6 +2767,9 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 		collaborationLocked: liveRoom?.collaborationLocked,
 		onCollaborationUndo: liveRoom?.requestUndo,
 		onUndo: handleUndo,
+		// Toggling (not just opening) so the key advertised in the sheet — "open or
+		// close this list" — actually behaves that way.
+		onOpenShortcuts: () => setShortcutsOpen((open) => !open),
 	});
 	// Live-adjust the frame rate: if a clip is already running, restart it immediately at
 	// the new speed rather than waiting for the next stop/start.
@@ -2312,21 +2806,38 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 
 	// ---- Progressive resolution: background full-res stream + in-place swap --------
 
+	const enhanceAbortRef = useRef<AbortController | null>(null);
+	const enhanceCancelledRef = useRef(false);
 	const runEnhance = async () => {
-		if (!pantsCase || !viewerReady || enhanceStartedRef.current) return;
+		if (!pantsCase) { setEnhance({ state: "failed", pct: null }); return; }
+		if (!viewerReady || enhanceStartedRef.current) return;
 		enhanceStartedRef.current = true;
+		const generation = ++enhanceGenerationRef.current;
+		enhanceCancelledRef.current = false;
+		const controller = new AbortController();
+		enhanceAbortRef.current = controller;
 		setEnhance({ state: "streaming", pct: 0 });
-		// The HD stream is the only download in flight, so any progress event is ours.
+		let enhancePhase: "ct" | "seg" = "ct";
+		const restoreViewerAppearance = () => {
+			if (!viewerReadyRef.current) return;
+			handleWindowChange(windowRef.current.w, windowRef.current.c);
+			setVisibilities([true, ...checkBoxDataRef.current.map((item) => !!checkStateRef.current[item.id])]);
+		};
 		const unsubscribe = subscribeToVolumeProgress((loaded, total) => {
-			if (total > 0) {
-				setEnhance({ state: "streaming", pct: Math.min(100, Math.round((loaded / total) * 100)) });
+			if (total > 0 && !controller.signal.aborted) {
+				const fraction = Math.min(1, loaded / total);
+				setEnhance({ state: "streaming", pct: enhancePhase === "ct" ? Math.round(fraction * 90) : 90 + Math.round(fraction * 10) });
 			}
 		});
+		const deadline = window.setTimeout(() => controller.abort(), VIEWER_LOAD_TIMEOUT_MS);
+		let pendingUpgrade: Promise<unknown> | null = null;
 		try {
-			const newVolumeId = await upgradeCtVolume(`${API_BASE}/api/get-main-nifti/${pantsCase}.nii.gz`);
+			pendingUpgrade = upgradeCtVolume(`${API_BASE}/api/get-main-nifti/${pantsCase}.nii.gz`, controller.signal);
+			const newVolumeId = await awaitViewerLoadOrAbort(pendingUpgrade as Promise<string | null>, controller.signal, () => {});
 			if (!viewerReadyRef.current) return;
 			if (!newVolumeId) {
-				setEnhance({ state: "failed", pct: null });
+				enhanceStartedRef.current = false;
+				setEnhance({ state: enhanceCancelledRef.current ? "idle" : "failed", pct: null });
 				return;
 			}
 			setVolumeId(newVolumeId);
@@ -2344,8 +2855,15 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 			// hdReady in the Annotate button) until this completes, since painting
 			// mid-swap would hit the same mismatch this is meant to fix.
 			if (segUrl) {
-				const segOk = await upgradeSegmentationVolume(`${API_BASE}/api/get-segmentations/${pantsCase}.nii.gz`);
+				// Stop showing CT byte progress while the mask is being rebuilt. The
+				// nifti loader emits the same global event for both downloads.
+				enhancePhase = "seg";
+				setEnhance({ state: "streaming", pct: 90 });
+				pendingUpgrade = upgradeSegmentationVolume(`${API_BASE}/api/get-segmentations/${pantsCase}.nii.gz`, controller.signal);
+				const segOk = await awaitViewerLoadOrAbort(pendingUpgrade as Promise<boolean>, controller.signal, () => {});
 				if (!segOk) {
+					restoreViewerAppearance();
+					enhanceStartedRef.current = false;
 					// CT upgraded but mask didn't — don't claim "done" (which the
 					// Annotate button treats as a green light) while the mask is
 					// still misaligned. Report failed so the button stays disabled
@@ -2354,11 +2872,26 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 					return;
 				}
 			}
+			restoreViewerAppearance();
 			setEnhance({ state: "done", pct: 100 });
 			sessionRef.current?.log("session", "Enhanced to full resolution");
-		} catch {
+		} catch (error) {
+			if (generation !== enhanceGenerationRef.current) return;
+			if (!controller.signal.aborted) console.warn("HD annotation upgrade failed.", error);
+			// The loader cannot abort its network request. Keep retries locked until
+			// its rollback settles, so a late completion cannot overwrite a new attempt.
+			if (controller.signal.aborted && pendingUpgrade) {
+				setEnhanceSettling(true);
+				const finish = () => {
+					if (generation !== enhanceGenerationRef.current) return;
+					restoreViewerAppearance(); enhanceStartedRef.current = false; setEnhanceSettling(false);
+				};
+				void pendingUpgrade.then(finish, finish);
+			} else enhanceStartedRef.current = false;
 			setEnhance({ state: "failed", pct: null });
 		} finally {
+			window.clearTimeout(deadline);
+			if (generation === enhanceGenerationRef.current) enhanceAbortRef.current = null;
 			unsubscribe();
 		}
 	};
@@ -2486,7 +3019,7 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 			// 32-organ catalog for them; checkBoxData should only ever contain segments
 			// the user actually creates (via createNewAnnotationClass), so hasAnySegments
 			// reflects reality instead of always being true.
-			if (!isLocal) {
+			if (!noSeg) {
 				const checkBoxData = segmentation_categories.map((filename, i) => ({
 					label: filenameToName(filename),
 					id: i + 1,
@@ -2494,7 +3027,8 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 				setCheckBoxData(checkBoxData);
 				const initialState = [true];
 				checkBoxData.forEach((item) => {
-					initialState[item.id] = !isSoloChallenge && !isQuizPractice && liveRoom?.metadata.mode !== "quiz";
+					initialState[item.id] = !isSoloChallenge && !isQuizPractice && liveRoom?.metadata.mode !== "quiz"
+						&& !HIDDEN_BY_DEFAULT_IDS.has(item.id);
 				});
 				setCheckState(initialState);
 			} else {
@@ -2502,10 +3036,12 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 				setCheckState([true]);
 			}
 		
-			const max = Math.max(...Object.keys(labelColorMap).map((key) => parseInt(key)));
+			setLabelColorMap(segmentation_category_colors);
+			setSegmentColorsHex({});
+			const max = Math.max(...Object.keys(segmentation_category_colors).map((key) => parseInt(key)));
 			const cmap: ColorLUT = Array.from({ length: max + 1 }, () => [0, 0, 0, 0]);
-			for (const key in labelColorMap) {
-				cmap[parseInt(key)] = labelColorMap[parseInt(key)];
+			for (const key in segmentation_category_colors) {
+				cmap[parseInt(key)] = segmentation_category_colors[parseInt(key)];
 			}
 		
 			// Local DICOM: build imageIds from the picked files instead of NIfTI URLs.
@@ -2542,9 +3078,14 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 					}
 					// Same idea for the 3D pane: CT transfer functions render MR as an
 					// opaque slab, so switch the preset set to Cornerstone's MR presets.
-					if (getCurrentVolumeModality() === "MR") {
-						setVolume3DPresets(VOLUME_3D_PRESETS_MR);
-						setVolumePreset(VOLUME_3D_PRESETS_MR[0].name);
+					const modality = getCurrentVolumeModality();
+					if (modality === "MR" || modality === "CT") {
+						const nextPresets = modality === "MR" ? VOLUME_3D_PRESETS_MR : VOLUME_3D_PRESETS;
+						setVolume3DPresets(nextPresets);
+						if (volumePresetModalityRef.current !== modality) {
+							setVolumePreset(nextPresets[0].name);
+							volumePresetModalityRef.current = modality;
+						}
 					}
 					acceptLoadedViewer(result);
 				} catch (e) {
@@ -2581,8 +3122,9 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 						rawUrl,
 						undefined,
 						setLoading,
-						{ resourceKey: "local-nifti", signal: controller.signal }
+						{ resourceKey: "local-nifti", signal: controller.signal, detectModality: true, scanName: getLocalNiftiFile()?.name }
 					);
+					if (result.scan) applyScanConfig(result.scan.modality, result.scan);
 					acceptLoadedViewer(result);
 				} catch (e) {
 					if (cancelled || (e instanceof DOMException && e.name === "AbortError")) return;
@@ -2597,7 +3139,7 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 				!ctUrl ||
 				// Solo quiz modes are CT-only until submission unlocks their reveal masks.
 				// Requiring that hidden mask here leaves the viewer loading forever.
-				(!segUrl && !isCvCase && !isQuizPractice && !isSoloChallenge) ||
+				(!segUrl && !isReconstruction && !isServerOnlyCase && !isQuizPractice && !isSoloChallenge) ||
 				!axial_ref.current ||
 				!sagittal_ref.current ||
 				!coronal_ref.current ||
@@ -2610,6 +3152,25 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 			try {
 				const loadDeadlineAt = Date.now() + VIEWER_LOAD_TIMEOUT_MS;
 				startLoadDeadline();
+				const savedStructures = (isLiveRoom || isQuizPractice || isSoloChallenge || isReconstruction) ? {}
+					: await loadSegmentationMetadata(API_BASE, caseId || sessionId || "", controller.signal, ownerId);
+				if (cancelled) return;
+				for (const [id, entry] of Object.entries(savedStructures)) {
+					while (cmap.length <= Number(id)) cmap.push([0, 0, 0, 0]);
+					cmap[Number(id)] = entry.color;
+				}
+				setLabelColorMap({ ...segmentation_category_colors, ...Object.fromEntries(Object.entries(savedStructures).map(([id, entry]) => [id, entry.color])) });
+				setSegmentColorsHex(Object.fromEntries(Object.entries(savedStructures).map(([id, entry]) => [id, colorToHex(entry.color)])));
+				setCheckBoxData(prev => {
+					const byId = new Map(prev.map(item => [item.id, item]));
+					for (const [id, entry] of Object.entries(savedStructures)) byId.set(Number(id), { id: Number(id), label: entry.name });
+					return [...byId.values()];
+				});
+				setCheckState(prev => {
+					const next = [...prev];
+					for (const id of Object.keys(savedStructures)) next[Number(id)] = true;
+					return next;
+				});
 				let attempt = 0;
 				while (!cancelled) {
 					try {
@@ -2622,13 +3183,23 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 								ctUrl,
 								segUrl ?? undefined,
 								setLoading,
-								{ resourceKey: ctUrl, signal: controller.signal }
+								{ resourceKey: ctUrl, signal: controller.signal, customLabels: savedStructures, detectModality: isUserScan }
 							),
 							controller.signal,
 							(result) => result.dispose()
 						);
 
 						clearLoadDeadline();
+						if (result.scan) applyScanConfig(result.scan.modality, result.scan);
+						const modality = getCurrentVolumeModality();
+						if (modality === "MR" || modality === "CT") {
+							const nextPresets = modality === "MR" ? VOLUME_3D_PRESETS_MR : VOLUME_3D_PRESETS;
+						setVolume3DPresets(nextPresets);
+						if (volumePresetModalityRef.current !== modality) {
+							setVolumePreset(nextPresets[0].name);
+							volumePresetModalityRef.current = modality;
+						}
+					}
 						acceptLoadedViewer(result);
 						break;
 					} catch (e) {
@@ -2683,6 +3254,10 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 		return () => {
 			cancelled = true;
 			clearLoadDeadline();
+			enhanceGenerationRef.current += 1;
+			enhanceAbortRef.current?.abort();
+			enhanceStartedRef.current = false;
+			setEnhanceSettling(false);
 			viewerReadyRef.current = false;
 			controller.abort();
 			disposeLoaded?.();
@@ -2694,8 +3269,10 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 		segUrl,
 		isDicom,
 		isLocalNifti,
+		isReconstruction,
 		isSoloChallenge,
 		liveRoom?.metadata.mode,
+		ownerId,
 		axial_ref,
 		sagittal_ref,
 		coronal_ref,
@@ -3011,7 +3588,7 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 		return () => ro.disconnect();
 	}, [renderingEngine, NV]);
 
-	const handlePresetClick = (preset: typeof CT_PRESETS[number]) => {
+	const handlePresetClick = (preset: { name: string; width: number; center: number }) => {
 		setActivePreset(preset.name);
 		handleWindowChange(preset.width, preset.center);
 		showWindowReadoutBriefly();
@@ -3182,6 +3759,13 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 							step={1}
 							value={info.current}
 							onChange={(e) => setPaneSliceIndex(pane, Number(e.target.value))}
+							onKeyDown={(event) => {
+								if (pane !== "axial") return;
+								const step = axialSliceBarKeyStep(event.key, info.total);
+								if (step === null) return;
+								event.preventDefault();
+								setPaneSliceIndex(pane, Math.max(0, Math.min(info.total - 1, info.current + step)));
+							}}
 							aria-label={`${pane} slice`}
 						/>
 						<SliceJumpInput ref={sliceJumpWrapRef} pane={pane} info={info} />
@@ -3196,17 +3780,105 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 					const top = Math.min(start[1], end[1]);
 					const width = Math.abs(end[0] - start[0]);
 					const height = Math.abs(end[1] - start[1]);
+					const isConfirming = boxSegment.status === "confirming";
 					return (
 						<div
 							style={{
 								position: "absolute",
 								left, top, width, height,
-								border: "1.5px dashed #6fd3ff",
+								border: isConfirming ? "1.5px solid #6fd3ff" : "1.5px dashed #6fd3ff",
+								boxShadow: isConfirming ? "0 0 0 1px rgba(111, 211, 255, 0.35), 0 0 14px rgba(111, 211, 255, 0.25)" : undefined,
 								background: "rgba(111, 211, 255, 0.12)",
-								pointerEvents: "none",
+								pointerEvents: isConfirming ? "auto" : "none",
 								zIndex: 40,
 							}}
+							onPointerDown={isConfirming ? (e) => boxSegment.startResize("move", e) : undefined}
+						>
+							{isConfirming && (
+								<>
+									<div onPointerDown={(e) => boxSegment.startResize("tl", e)} style={{position: "absolute", top: -6, left: -6, width: 12, height: 12, background: "#6fd3ff", border: "2px solid #fff", borderRadius: "50%", boxShadow: "0 1px 4px rgba(0,0,0,0.5)", cursor: "nwse-resize"}} />
+									<div onPointerDown={(e) => boxSegment.startResize("t", e)} style={{position: "absolute", top: -5, left: "50%", marginLeft: -5, width: 10, height: 10, background: "#6fd3ff", border: "2px solid #fff", borderRadius: "50%", boxShadow: "0 1px 4px rgba(0,0,0,0.5)", cursor: "ns-resize"}} />
+									<div onPointerDown={(e) => boxSegment.startResize("tr", e)} style={{position: "absolute", top: -6, right: -6, width: 12, height: 12, background: "#6fd3ff", border: "2px solid #fff", borderRadius: "50%", boxShadow: "0 1px 4px rgba(0,0,0,0.5)", cursor: "nesw-resize"}} />
+									<div onPointerDown={(e) => boxSegment.startResize("l", e)} style={{position: "absolute", left: -5, top: "50%", marginTop: -5, width: 10, height: 10, background: "#6fd3ff", border: "2px solid #fff", borderRadius: "50%", boxShadow: "0 1px 4px rgba(0,0,0,0.5)", cursor: "ew-resize"}} />
+									<div onPointerDown={(e) => boxSegment.startResize("r", e)} style={{position: "absolute", right: -5, top: "50%", marginTop: -5, width: 10, height: 10, background: "#6fd3ff", border: "2px solid #fff", borderRadius: "50%", boxShadow: "0 1px 4px rgba(0,0,0,0.5)", cursor: "ew-resize"}} />
+									<div onPointerDown={(e) => boxSegment.startResize("bl", e)} style={{position: "absolute", bottom: -6, left: -6, width: 12, height: 12, background: "#6fd3ff", border: "2px solid #fff", borderRadius: "50%", boxShadow: "0 1px 4px rgba(0,0,0,0.5)", cursor: "nesw-resize"}} />
+									<div onPointerDown={(e) => boxSegment.startResize("b", e)} style={{position: "absolute", bottom: -5, left: "50%", marginLeft: -5, width: 10, height: 10, background: "#6fd3ff", border: "2px solid #fff", borderRadius: "50%", boxShadow: "0 1px 4px rgba(0,0,0,0.5)", cursor: "ns-resize"}} />
+									<div onPointerDown={(e) => boxSegment.startResize("br", e)} style={{position: "absolute", bottom: -6, right: -6, width: 12, height: 12, background: "#6fd3ff", border: "2px solid #fff", borderRadius: "50%", boxShadow: "0 1px 4px rgba(0,0,0,0.5)", cursor: "nwse-resize"}} />
+								</>
+							)}
+						</div>
+					);
+				})()}
+				{activeToolbarTool === "boxSegment" && boxSegment.pane === pane && boxSegment.status === "confirming" && boxSegment.liveBox && (() => {
+					const [start, end] = boxSegment.liveBox;
+					const left = Math.min(start[0], end[0]);
+					const top = Math.min(start[1], end[1]);
+					const width = Math.abs(end[0] - start[0]);
+					const height = Math.abs(end[1] - start[1]);
+					return (
+						<ConfirmBar
+							left={left}
+							top={top}
+							width={width}
+							height={height}
+							onApply={() => boxSegment.confirm()}
+							onCancel={() => boxSegment.cancel()}
 						/>
+					);
+				})()}
+				{(activeToolbarTool === "lassoSegment" || activeToolbarTool === "scribbleSegment") &&
+					(activeToolbarTool === "lassoSegment" ? lassoSegment : scribbleSegment).pane === pane &&
+					(activeToolbarTool === "lassoSegment" ? lassoSegment : scribbleSegment).freehand.length > 0 && (() => {
+					const tool = activeToolbarTool === "lassoSegment" ? lassoSegment : scribbleSegment;
+					const pts2d = tool.freehand.map(w => worldToVisiblePaneCanvas(pane, w)).filter(Boolean) as [number, number][];
+					if (pts2d.length < 2) return null;
+					const pointsStr = pts2d.map(p => `${p[0]},${p[1]}`).join(" ");
+					const isLasso = activeToolbarTool === "lassoSegment";
+					const isConfirming = tool.status === "confirming";
+
+					let minX = 0, minY = 0, maxX = 0, maxY = 0;
+					if (isConfirming) {
+						minX = Math.min(...pts2d.map(p => p[0]));
+						minY = Math.min(...pts2d.map(p => p[1]));
+						maxX = Math.max(...pts2d.map(p => p[0]));
+						maxY = Math.max(...pts2d.map(p => p[1]));
+					}
+
+					return (
+						<>
+							<svg style={{ position: "absolute", top: 0, left: 0, width: "100%", height: "100%", pointerEvents: "none", zIndex: 40 }}>
+								{isLasso ? (
+									<polygon points={pointsStr} fill="rgba(111, 211, 255, 0.2)" stroke="#6fd3ff" strokeWidth="2" strokeDasharray="4 4" />
+								) : (
+									<polyline points={pointsStr} fill="none" stroke="#6fd3ff" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />
+								)}
+							</svg>
+							{isConfirming && (
+								<div
+									style={{
+										position: "absolute",
+										left: minX, top: minY, width: maxX - minX, height: maxY - minY,
+										border: "1px dashed rgba(111, 211, 255, 0.5)",
+										pointerEvents: "auto",
+										zIndex: 41,
+									}}
+								onPointerDown={(e) => tool.startLassoResize("move", e)}
+							>
+								{/* Translate-only (Fix B): corner-resize axis-scaled the outline
+								    into anatomically meaningless shapes — removed. */}
+							</div>
+							)}
+							{isConfirming && (
+								<ConfirmBar
+									left={minX}
+									top={minY}
+									width={maxX - minX}
+									height={maxY - minY}
+									onApply={() => tool.confirm()}
+									onCancel={() => tool.cancel()}
+								/>
+							)}
+						</>
 					);
 				})()}
 			</>
@@ -3246,16 +3918,6 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 		sessionRef.current?.log("opacity", `Fill opacity set to ${value}%`, 1200);
 	};
 
-	const handleOutlineOpacityChange = (
-		event: React.ChangeEvent<HTMLInputElement>
-	) => {
-		const value = Number(event.target.value);
-		setOutlineOpacityValue(value);
-		setOutlineOpacity(value / 100);
-		sessionRef.current?.log("opacity", `Border opacity set to ${value}%`, 1200);
-	};
-
-
 	// Per-organ volume (cm³) + mean HU — the existing quantitative layer the backend
 	// already computes for the PDF report, surfaced inline. Fetched once, on first open.
 	const loadOrganStats = async () => {
@@ -3265,7 +3927,10 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 		try {
 			const fd = new FormData();
 			fd.append("sessionKey", String(caseId));
-			const res = await fetch(`${API_BASE}/api/mask-data`, { method: "POST", body: fd });
+			const res = pantsCase && !isServerOnlyCase && !sessionId && !isLocal
+				? await fetch(`${API_BASE}/api/cases/${encodeURIComponent(pantsCase)}/organ-stats`)
+				: await fetch(`${API_BASE}/api/mask-data`, { method: "POST", body: fd });
+			if (!res.ok) throw new Error(`HTTP ${res.status}`);
 			const data = await res.json();
 			// The endpoint returns its errors with HTTP 200 + an `error` field, so check both.
 			if (!res.ok || data.error) {
@@ -3333,7 +3998,7 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 		if (enhance.state === "done") {
 			setAnnotateHdLoading(false);
 			setShowAnnotationToolbar(true);
-		} else if (enhance.state === "failed") {
+		} else if (enhance.state === "failed" || (enhance.state === "idle" && enhanceCancelledRef.current)) {
 			setAnnotateHdLoading(false);
 		}
 	}, [enhance.state, annotateHdLoading]);
@@ -3346,15 +4011,21 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 	// overlay; the toolbar/SegmentsPopup only appear once that finishes
 	// (see the effect above), since painting before the full-res
 	// segmentation volume exists would edit a mask on the wrong grid.
+	const loadErrorRef = useRef<HTMLDivElement>(null);
+	useDialogFocus(Boolean(dicomError), loadErrorRef, { lockScroll: false });
+	const hdOverlayRef = useRef<HTMLDivElement>(null);
+	const hdCancelRef = useRef<HTMLButtonElement>(null);
+	const cancelAnnotateHd = () => { enhanceCancelledRef.current = true; enhanceAbortRef.current?.abort(); };
+	useDialogFocus(annotateHdLoading, hdOverlayRef, { initialFocus: hdCancelRef, onEscape: cancelAnnotateHd, lockScroll: false });
 	const handleAnnotateClick = () => {
-		if (collaborationDisabled) return;
+		if (collaborationDisabled || enhanceSettling) return;
 		const hdReadyNow = isHd || enhance.state === "done";
 		if (hdReadyNow) {
 			handleToggleAnnotationToolbar();
 			return;
 		}
 		setAnnotateHdLoading(true);
-		if (enhance.state === "idle") void runEnhance();
+		if (enhance.state === "idle" || enhance.state === "failed") void runEnhance();
 	};
 
 	const handleToggleAnnotationToolbar = () => {
@@ -3374,25 +4045,6 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 			setEditMode(null);
 			setActiveToolbarTool(null);
 		}
-	};
-
-	// Every OTHER main-toolbar icon (crosshair, measure, view, cine, layout,
-	// window preset, adjust, download, HD) needs to close the annotation
-	// toolbar/SegmentsPopup the same way pressing Annotate again does —
-	// previously only the Annotate button itself (and a couple of the
-	// right-side panel togglers like Stats/Metadata/Measurements) ran this
-	// teardown, so clicking e.g. Crosshair or Measure while annotating left
-	// the horizontal toolbar and the class popup visibly open even though
-	// navigation/measurement mode had taken over underneath them. Mirrors
-	// the closing branch of handleToggleAnnotationToolbar exactly, just
-	// gated on "was it open" instead of always toggling.
-	const closeAnnotationToolbarIfOpen = () => {
-		if (!showAnnotationToolbar) return;
-		setShowAnnotationToolbar(false);
-		setActiveCatalogOrganId(null);
-		setActiveSegmentState(null);
-		setEditMode(null);
-		setActiveToolbarTool(null);
 	};
 
 	const handleToggleStats = () => {
@@ -3443,9 +4095,10 @@ const aiActions = useMemo(() => buildViewerActions({
 	handleWindowChange,
 	setViewModeFn: setViewMode,
 	setActiveMeasureToolFn: setActiveMeasureTool,
-	caseId: String(caseId),
-	apiBase: API_BASE,
-}), [checkBoxData, caseId, handleWindowChange]);
+	setZoomLevel,
+	// MRI has no tissue-specific CT windows: every named preset means "the scan's own auto window".
+	resolveWindowPreset: scanModality === "MR" && mrPresets.length ? () => ({ width: mrPresets[0].width, center: mrPresets[0].center }) : undefined,
+}), [checkBoxData, handleWindowChange, scanModality, mrPresets]);
 
 const statRows = useMemo(
 () =>
@@ -3463,6 +4116,14 @@ const flaggedOrgans = useMemo(() => summarizeOutOfRange(statRows), [statRows]);
 const customOrgans = useMemo(
     () => checkBoxData.filter((o) => o.id > segmentation_categories.length),
     [checkBoxData]
+);
+const { ids: editedCatalogIds, revisions: maskRevisions } = useEditedCatalogIds(caseId, segmentation_categories.length);
+const editedCatalogOrgans = useMemo(
+	() => editedCatalogIds.flatMap((id) => {
+		const organ = checkBoxData.find((item) => item.id === id);
+		return organ ? [organ] : [];
+	}),
+	[checkBoxData, editedCatalogIds]
 );
 
 
@@ -3492,6 +4153,34 @@ const logicalOpSegments = useMemo(() => {
 	const presentIds = new Set(organCatalog.map((o) => o.id));
 	return checkBoxData.filter((s) => s.id > segmentation_categories.length || presentIds.has(s.id));
 }, [checkBoxData, organCatalog]);
+
+// One structure list for editing: present catalog organs and custom structures.
+const toolbarStructures = checkBoxData;
+// A CancerVerse case's mask holds tumors only: its organ panel is one "Tumors" group of the types this
+// scan has (all thirteen until the mask is loaded; none when the scan has no tumor mask).
+const [cvLoadedSegmentIndices, setCvLoadedSegmentIndices] = useState<Set<number> | null>(null);
+useEffect(() => {
+    setCvLoadedSegmentIndices(null);
+    if (!isCvCase || !segUrl) return;
+    return subscribeToSegmentationLoaded(() => {
+        setCvLoadedSegmentIndices(getPresentSegmentIndices());
+    });
+}, [isCvCase, segUrl]);
+
+const cvTumorSystem = useMemo<OrganSystemsAllType>(() => {
+    const allTumorIds = segmentation_categories
+        .map((_, index) => index + 1)
+        .filter((id) => CANCERVERSE_TUMOR_IDS.has(id));
+    const loadedTumorIds = cvLoadedSegmentIndices
+        ? allTumorIds.filter((id) => cvLoadedSegmentIndices.has(id))
+        : [];
+    // Keep the full list while streaming, and when a completed mask contains no
+    // recognized tumor classes. Otherwise show only tumor classes present in it.
+    const visibleIds = loadedTumorIds.length > 0 ? loadedTumorIds : allTumorIds;
+    return {
+        Tumors: segUrl ? visibleIds.map((id) => segmentation_categories[id - 1]) : [],
+    };
+}, [segUrl, cvLoadedSegmentIndices]);
 
 const [logicalOp, setLogicalOp] = useState<LogicalOperation>("copy");
 const [logicalOpSourceId, setLogicalOpSourceId] = useState<number | null>(null);
@@ -3556,6 +4245,11 @@ const aiAvailableOrgans = useMemo(() => {
 	};
 	const handleMouseClick = async (e: MouseEvent) => {
 		const idx = getOrganLabelOnClick();
+		if (e.shiftKey && typeof idx === "number" && idx > 0) {
+			setActiveSegment(idx);
+			jumpCrosshairToSegmentCentroid(idx);
+			return;
+		}
 		if (idx === undefined || typeof idx !== "number") {
 			setToolTip({
 				visible: false,
@@ -3590,7 +4284,7 @@ const aiAvailableOrgans = useMemo(() => {
 				plane: pane,
 			});
 		}
-		if (!hoverIdentifyEnabled) return;
+		if (!hoverIdentifyEnabled || noSeg) return;
 		const idx = getOrganLabelAtPoint(pane, e.clientX, e.clientY);
 		if (!idx) {
 			setHoverOrganTip((t) => (t.visible ? { ...t, visible: false } : t));
@@ -3627,7 +4321,7 @@ const aiAvailableOrgans = useMemo(() => {
 				? `/case/${soloChallenge.challenge.case_id}`
 				: quizPractice
 					? `/case/${quizPractice.pack.case_id}`
-					: "/dashboard";
+					: (isLocal || sessionId) ? "/upload" : "/dashboard";
 	};
 	// const PREVIEW_IDS = [1, 17, 30, 35, 121];
 
@@ -3635,6 +4329,26 @@ const aiAvailableOrgans = useMemo(() => {
 	// 	navigate("/");
 	// 	return null;
 	// }
+
+	if (caseError) {
+		return (
+			<MessagePage eyebrow="Case" title="This case isn't available" alert actions={[
+				{ label: "Browse the dataset", to: "/dashboard" },
+				{ label: "Retry", onClick: () => setProbeAttempt((n) => n + 1) },
+			]}>
+				<p>Case {caseId} is not available. Check the number in the link, or pick a case from the dataset.</p>
+			</MessagePage>
+		);
+	}
+	if (sessionError) {
+		return (
+			<MessagePage eyebrow="Session" title="This scan isn't available" alert actions={[
+				{ label: "Browse the dataset", to: "/dashboard" },
+			]}>
+				<p>The link may be incomplete, the scan may belong to another account, or it may have been removed. Sign in with the account that uploaded it, or ask the person who shared it for a new link.</p>
+			</MessagePage>
+		);
+	}
 
 	return (
 		<div
@@ -3689,7 +4403,7 @@ const aiAvailableOrgans = useMemo(() => {
 					    show + edit the same friendly name the Upload page shows -- both
 					    read/write recentUploads, so renaming here updates it there too. */}
 					<div className="vp-tb-id">
-						<span className="vp-tb-id__eyebrow">{sessionId ? "Session" : "Case"}</span>
+						<span className="vp-tb-id__eyebrow">{scanDetected && isUserScan ? `${scanModality === "MR" ? "MRI" : "CT"} · ` : ""}{sessionId ? "Session" : "Case"}</span>
 						{renamingScan ? (
 							<input
 								autoFocus
@@ -3784,7 +4498,7 @@ const aiAvailableOrgans = useMemo(() => {
 							ref={windowFlyout.btnRef}
 							className={`vp-tb-mini vp-tb-mini--flyout ${windowFlyout.open ? "vp-tb-mini--active" : ""}`}
 							onClick={windowFlyout.toggle}
-							aria-label="CT window preset"
+							aria-label="Window preset"
 							aria-haspopup="menu"
 							aria-expanded={windowFlyout.open}
 						>
@@ -3799,7 +4513,7 @@ const aiAvailableOrgans = useMemo(() => {
 									ref={windowFlyout.menuRef}
 									style={{ position: "fixed", top: windowFlyout.pos.top, left: windowFlyout.pos.left }}
 								>
-									{CT_PRESETS.map((preset) => (
+									{(scanModality === "MR" ? mrPresets : CT_PRESETS).map((preset) => (
 										<button
 											key={preset.name}
 											className={`vp-flyout__item ${activePreset === preset.name ? "is-active" : ""}`}
@@ -3840,7 +4554,7 @@ const aiAvailableOrgans = useMemo(() => {
 									ref={adjustFlyout.menuRef}
 									style={{ position: "fixed", top: adjustFlyout.pos.top, left: adjustFlyout.pos.left }}
 								>
-									{!isLocal && (
+									{!noSeg && (
 										<>
 											<label className="vp-tb-slider" title="Mask fill opacity">
 												<span className="vp-tb-slider__label">Fill</span>
@@ -3852,22 +4566,12 @@ const aiAvailableOrgans = useMemo(() => {
 												/>
 												<span className="vp-tb-slider__val">{Math.round(opacityValue)}%</span>
 											</label>
-											<label className="vp-tb-slider" title="Mask border opacity">
-												<span className="vp-tb-slider__label">Border</span>
-												<input
-													type="range" min="0" max="100" step="1" className="vp-range"
-													aria-label="Mask border opacity"
-													value={outlineOpacityValue}
-													onChange={handleOutlineOpacityChange}
-												/>
-												<span className="vp-tb-slider__val">{Math.round(outlineOpacityValue)}%</span>
-											</label>
 										</>
 									)}
-									<label className="vp-tb-slider" title="Brightness (window level)">
-										<span className="vp-tb-slider__label">Brt</span>
+									<label className="vp-tb-slider" title="Brightness (the window level). A lower number is a brighter image.">
+										<span className="vp-tb-slider__label">Brightness</span>
 										<input
-											type="range" min="-1000" max="1000" step="1" className="vp-range"
+											type="range" min={intensityRange ? -intensityRange.max : -1000} max={intensityRange ? -intensityRange.min : 1000} step={intensityRange ? (intensityRange.max - intensityRange.min) / 1000 : 1} className="vp-range"
 											aria-label="Brightness"
 											value={windowCenter * -1}
 											onChange={(e) => {
@@ -3875,11 +4579,12 @@ const aiAvailableOrgans = useMemo(() => {
 												showWindowReadoutBriefly();
 											}}
 										/>
+										<span className="vp-tb-slider__val">L {Math.round(windowCenter)}{intensityUnit(scanModality)}</span>
 									</label>
-									<label className="vp-tb-slider" title="Contrast (window width)">
-										<span className="vp-tb-slider__label">Con</span>
+									<label className="vp-tb-slider" title="Contrast (the window width). A narrower window is a higher-contrast image.">
+										<span className="vp-tb-slider__label">Contrast</span>
 										<input
-											type="range" min="1" max="2000" step="1" className="vp-range"
+											type="range" min={intensityRange ? (intensityRange.max - intensityRange.min) / 1000 : 1} max={intensityRange ? intensityRange.max - intensityRange.min : 2000} step={intensityRange ? (intensityRange.max - intensityRange.min) / 1000 : 1} className="vp-range"
 											aria-label="Contrast"
 											value={windowWidth}
 											onChange={(e) => {
@@ -3887,11 +4592,12 @@ const aiAvailableOrgans = useMemo(() => {
 												showWindowReadoutBriefly();
 											}}
 										/>
+										<span className="vp-tb-slider__val">W {Math.round(windowWidth)}{intensityUnit(scanModality)}</span>
 									</label>
 									<label className="vp-tb-slider" title="Zoom">
 										<span className="vp-tb-slider__label">Zoom</span>
 										<input
-											type="range" min="0.5" max="2" step="0.05" className="vp-range"
+											type="range" min={MIN_ZOOM} max={MAX_ZOOM} step="0.05" className="vp-range"
 											aria-label="Zoom"
 											value={zoomLevel}
 											onChange={(e) => setZoomLevel(Number(e.target.value))}
@@ -3933,6 +4639,7 @@ const aiAvailableOrgans = useMemo(() => {
 													setCrosshairToolActive((prev) => !prev);
 												}}
 												aria-label="Crosshair mode"
+									aria-pressed={crosshairToolActive && !activeMeasureTool && !editMode && activeToolbarTool !== "pointSegment" && activeToolbarTool !== "boxSegment"}
 											>
 												<IconPointer size={20} color={crosshairToolActive && !activeMeasureTool && !editMode && activeToolbarTool !== "pointSegment" && activeToolbarTool !== "boxSegment" ? "#08090b" : "white"} />
 												<span className="vp-tool__tip">Crosshair</span>
@@ -3943,10 +4650,12 @@ const aiAvailableOrgans = useMemo(() => {
 											<div className="vp-toolgroup" ref={measureFlyout.groupRef}>
 												<button
 													ref={measureFlyout.btnRef}
-												className={`vp-tool ${measureToolActive || measureFlyout.open ? "vp-tool--active" : ""}`}
+													className={`vp-tool vp-tool--named ${measureToolActive || measureFlyout.open ? "vp-tool--active" : ""}`}
 												onClick={measureFlyout.toggle}
 												disabled={collaborationDisabled}
-													aria-label="Measurement tools"
+														aria-label={activeMeasureTool
+															? `Measurement tools: ${MEASURE_TOOLS.find((tool) => tool.name === activeMeasureTool)?.label.replace(/ \(mm\)$/, "") ?? "Active"}`
+															: "Measurement tools"}
 													aria-haspopup="menu"
 													aria-expanded={measureFlyout.open}
 												>
@@ -3996,7 +4705,7 @@ const aiAvailableOrgans = useMemo(() => {
 													)}
 											</div>
 
-											{/* View ▾ — hover-identify + reference lines (toggles) and flip/rotate
+											{/* View ▾ — hover-identify + reference lines (toggles) and flip
 											    (one-shot actions on the focused pane). */}
 											<div className="vp-toolgroup" ref={viewFlyout.groupRef}>
 												<button
@@ -4047,7 +4756,7 @@ const aiAvailableOrgans = useMemo(() => {
 															<button
 																className="vp-flyout__item"
 																role="menuitem"
-																title="The focused pane — last one scrolled or clicked"
+																title="The focused pane (last one scrolled or clicked)"
 																onClick={() => {
 																	handleFlipHorizontal();
 																	viewFlyout.close();
@@ -4059,14 +4768,14 @@ const aiAvailableOrgans = useMemo(() => {
 															<button
 																className="vp-flyout__item"
 																role="menuitem"
-																title="The focused pane — last one scrolled or clicked"
+																title="The focused pane (last one scrolled or clicked)"
 																onClick={() => {
-																	handleRotate90Clockwise();
+																	handleFlipVertical();
 																	viewFlyout.close();
 																}}
 															>
-																<IconRotateClockwise size={18} />
-																<span>Rotate 90° clockwise</span>
+																<IconFlipVertical size={18} />
+																<span>Flip vertical</span>
 															</button>
 														</div>,
 														document.body
@@ -4090,7 +4799,7 @@ const aiAvailableOrgans = useMemo(() => {
 														<IconPlayerPlay size={20} color={cineFlyout.open ? "#08090b" : "white"} />
 													)}
 													<span className="vp-tool__tip">
-														{cinePlaying ? `Cine playing (${cineFps} fps) — click for controls` : "Cine controls (V to play)"}
+														{cinePlaying ? `Cine playing (${cineFps} fps). Click for controls` : "Cine controls (V to play)"}
 													</span>
 												</button>
 												{cineFlyout.open && cineFlyout.pos &&
@@ -4127,34 +4836,7 @@ const aiAvailableOrgans = useMemo(() => {
 													)}
 											</div>
 
-											{/* Undo/redo stay standalone (not grouped) — they're used constantly
-											    during a review and shouldn't cost an extra click to reach. Cover
-											    measurements as well as mask edits; ⌘Z/⇧⌘Z work everywhere too.
-											    Wrapped in undoRedoGroupRef so clicking either button never closes
-											    an already-open annotation ribbon (see the topbar's onClick above) —
-											    undo/redo history is independent of ribbon visibility. */}
-											<div ref={undoRedoGroupRef} style={{ display: "contents" }}>
-												<button
-													className="vp-tool"
-												onClick={() => liveRoom ? liveRoom.requestUndo() : handleUndo()}
-												disabled={collaborationDisabled}
-													aria-label="Undo"
-												>
-													<IconArrowBackUp size={20} color="white" />
-													<span className="vp-tool__tip">Undo (⌘Z) — measurements & mask edits</span>
-												</button>
-												<button
-													className="vp-tool"
-													onClick={() => redoMaskEdit()}
-													disabled={Boolean(liveRoom)}
-													aria-label="Redo"
-												>
-													<IconArrowForwardUp size={20} color="white" />
-													<span className="vp-tool__tip">Redo (⇧⌘Z)</span>
-												</button>
-											</div>
-											
-											{!isLocal && !soloChallenge && liveRoom?.metadata.mode !== "quiz" && (() => {
+										{!noSeg && !soloChallenge && liveRoom?.metadata.mode !== "quiz" && (() => {
 												// Annotating on the low-res stream would edit a mask that
 												// doesn't line up with the eventual full-res volume — but
 												// the button itself is never disabled for that reason
@@ -4163,24 +4845,25 @@ const aiAvailableOrgans = useMemo(() => {
 												// loading overlay; the toolbar only opens once that
 												// finishes (see handleAnnotateClick / annotateHdLoading).
 													const hdReady = isHd || enhance.state === "done";
-													const annotationDisabled = collaborationDisabled;
+													const annotationDisabled = collaborationDisabled || enhanceSettling;
 												return (
 													<button
 														ref={annotatePencilRef}
-														className={`vp-tool ${showAnnotationToolbar ? "vp-tool--active" : ""} ${annotationDisabled ? "vp-tool--disabled" : ""} ${annotateHdLoading ? "vp-tool--busy" : ""}`}
+														className={`vp-tool vp-tool--named ${showAnnotationToolbar ? "vp-tool--active" : ""} ${annotationDisabled ? "vp-tool--disabled" : ""} ${annotateHdLoading ? "vp-tool--busy" : ""}`}
 														onClick={handleAnnotateClick}
 															disabled={annotationDisabled}
 															aria-disabled={annotationDisabled}
-														aria-label="Annotate"
+														aria-label="Segment"
 														aria-pressed={showAnnotationToolbar}
 													>
 														<IconPencil size={20} color={showAnnotationToolbar ? "#08090b" : "white"} />
 														<span className="vp-tool__tip">
-															{hdReady ? "Annotate" : "Annotate — loads HD resolution first"}
+															{hdReady ? "Segment" : "Segment — loads HD resolution first"}
 														</span>
 													</button>
 												);
 											})()}
+
 
 											{/* Capture ▾ — snapshot, voice-narrated reading session, share link. */}
 											{!soloChallenge && <div className="vp-toolgroup" ref={captureFlyout.groupRef}>
@@ -4195,7 +4878,7 @@ const aiAvailableOrgans = useMemo(() => {
 													<IconCamera size={20} color={captureFlyout.open ? "#08090b" : "white"} />
 													<span className="vp-tool__caret" />
 													<span className="vp-tool__tip">
-														{readingSession ? "Recording — capture / share" : "Capture"}
+														{readingSession ? "Recording: capture or share" : "Capture"}
 													</span>
 												</button>
 												{captureFlyout.open && captureFlyout.pos &&
@@ -4237,7 +4920,7 @@ const aiAvailableOrgans = useMemo(() => {
 																			: "Record reading session"}
 																</span>
 															</button>
-															{!isLocal && (
+															{!noSeg && (
 																<button
 																	className="vp-flyout__item"
 																	role="menuitem"
@@ -4278,7 +4961,7 @@ const aiAvailableOrgans = useMemo(() => {
 															ref={panelsFlyout.menuRef}
 															style={{ position: "fixed", top: panelsFlyout.pos.top, left: panelsFlyout.pos.left }}
 														>
-															{!isLocal && (
+															{!noSeg && (
 																<button
 																	className={`vp-flyout__item ${showOrganDetails ? "is-active" : ""}`}
 																	role="menuitem"
@@ -4298,7 +4981,7 @@ const aiAvailableOrgans = useMemo(() => {
 																	<span>Organs</span>
 																</button>
 															)}
-															{!isLocal && (
+															{!noSeg && (
 																<button
 																	className={`vp-flyout__item ${showStats ? "is-active" : ""}`}
 																	role="menuitem"
@@ -4311,7 +4994,7 @@ const aiAvailableOrgans = useMemo(() => {
 																	<span>Organ stats</span>
 																</button>
 															)}
-															{!isLocal && (
+															{!noSeg && (
 																<button
 																	className={`vp-flyout__item ${showMetadata ? "is-active" : ""}`}
 																	role="menuitem"
@@ -4332,7 +5015,7 @@ const aiAvailableOrgans = useMemo(() => {
 																	setShowMetadata(false);
 																	setShowAnnotationToolbar(false);
 																	setEditMode(null);
-																	setActiveToolbarTool(null);										
+																	setActiveToolbarTool(null);
 																	setShowMeasurePanel((v) => !v);
 																	panelsFlyout.close();
 																}}
@@ -4348,9 +5031,9 @@ const aiAvailableOrgans = useMemo(() => {
 
 											{/* Report and Download stay standalone and separate (not grouped with
 											    each other) — distinct export actions users reach for independently. */}
-											{!isLocal && !soloChallenge && !quizPractice && !liveRoom && (
+											{!isLocal && !sessionId && !soloChallenge && !quizPractice && !liveRoom && (
 												<button
-													className="vp-tool"
+													className="vp-tool vp-tool--named"
 													onClick={() => {
 														track("report_open");
 														setViewMode("3d");
@@ -4369,7 +5052,6 @@ const aiAvailableOrgans = useMemo(() => {
 												<button
 													className={`vp-tool ${isHd || enhance.state === "done" ? "vp-tool--active" : ""} ${enhance.state === "streaming" ? "vp-tool--busy" : ""}`}
 													onClick={() => {
-														closeAnnotationToolbarIfOpen();
 														// Full-res streams in automatically and swaps in place; the button
 														// is the status + manual trigger, with reload as the failure path.
 														if (isHd) toggleHd();
@@ -4389,35 +5071,21 @@ const aiAvailableOrgans = useMemo(() => {
 																: enhance.state === "done"
 																	? "Full resolution ✓"
 																	: enhance.state === "failed"
-																		? "Enhance failed — click to reload in HD"
+																		? "Enhance failed. Click to reload in HD"
 																		: "Load full resolution"}
 													</span>
 												</button>
 											)}
-											{!isLocal && !soloChallenge && (
+											{!noSeg && !soloChallenge && liveRoom?.metadata.mode !== "quiz" && (
 												<button
 													type="button"
 													className={`vp-tool ${showAISidebar ? "vp-tool--active" : ""}`}
 													onClick={handleToggleAISidebar}
-													aria-label={
-														showAISidebar
-														? "Close BodyMaps AI"
-														: "Open BodyMaps AI"
-													}
-													aria-expanded={showAISidebar}
+													aria-label="BodyMaps AI"
+													aria-pressed={showAISidebar}
 												>
-													<span
-														style={{
-															fontFamily: "var(--vp-mono)",
-															fontSize: "12px",
-															fontWeight: 700,
-														}}
-													>
-														AI
-													</span>
-													<span className="vp-tool__tip">
-														{showAISidebar ? "Close BodyMaps AI" : "BodyMaps AI"}
-													</span>
+													<span className="vp-tool__ai-icon" aria-hidden="true">AI</span>
+													<span className="vp-tool__tip">BodyMaps AI</span>
 												</button>
 											)}
 											{!liveRoom && params.caseId && (
@@ -4427,10 +5095,14 @@ const aiAvailableOrgans = useMemo(() => {
 													onClick={() => setShowLiveRoomCreate(true)}
 													aria-label="Start Live Room"
 												>
-													<IconUsersGroup size={17} />
-													<span className="vp-tool__tip">Live Room</span>
+													<IconUsersGroup size={18} aria-hidden="true" />
+													<span className="vp-tool__tip">Start Live Room</span>
 												</button>
 											)}
+											<button type="button" className="vp-tool" onClick={openShortcuts} aria-label="Keyboard shortcuts">
+												<IconKeyboard size={18} aria-hidden="true" />
+												<span className="vp-tool__tip">Keyboard shortcuts</span>
+											</button>
 										</div>
 				</div>
 
@@ -4440,7 +5112,7 @@ const aiAvailableOrgans = useMemo(() => {
 			     above pushing it down). The stage's ResizeObserver refits the canvases
 			     whenever a dock opens or closes. */}
 			<div className="vp-body">
-				{!isLocal && !soloChallenge && (
+				{!noSeg && !soloChallenge && (
 					<OrganCheckbox
 						setCheckState={setCheckState}
 						checkState={checkState}
@@ -4450,6 +5122,16 @@ const aiAvailableOrgans = useMemo(() => {
 						labelColorMap={labelColorMap}
 						onJumpToOrgan={handleJumpToOrgan}
 						customOrgans={customOrgans}
+						{...(isCvCase
+							? {
+									systemList: ["Tumors" as const],
+									systemMap: cvTumorSystem,
+									title: "Tumors",
+									emptyNote: "No tumor mask for this scan.",
+								}
+							: isAtlasCase
+								? { systemMap: AtlasOrganSystems }
+								: {})}
 					/>
 				)}
 
@@ -4458,9 +5140,11 @@ const aiAvailableOrgans = useMemo(() => {
 
 				{loading ? (
 					<div className="vp-loading">
-						<div className="vp-spinner" />
-						<div className="vp-loading__text">Preparing case {caseId}…</div>
-						{pantsCase && (dlDone || dlPct != null) && (
+						<div className="vp-loading__text">{sessionId || isLocal ? "Preparing scan…" : <>Preparing case <span className="vp-loading__id">{caseId}</span>…</>}</div>
+						{isLocal || sessionId
+							? <Link className="vp-loading__back" to="/upload">Back to upload</Link>
+							: <Link className="vp-loading__back" to="/dashboard">Back to dataset</Link>}
+						{(dlDone || dlPct != null) && (
 							<div className="vp-progress">
 								<div className="vp-progress__head">
 									<span className="vp-progress__label">
@@ -4473,7 +5157,7 @@ const aiAvailableOrgans = useMemo(() => {
 								<div className="vp-progress__track">
 									<div
 										className={`vp-progress__fill ${dlDone ? "is-finalizing" : ""}`}
-										style={dlDone ? undefined : { width: `${dlPct ?? 0}%` }}
+										style={dlDone ? undefined : { transform: `scaleX(${(dlPct ?? 0) / 100})` }}
 									/>
 								</div>
 							</div>
@@ -4499,12 +5183,12 @@ const aiAvailableOrgans = useMemo(() => {
 					<div
 						className="vp-pane-wrap"
 						style={{ ...panelStyle("axial"), ...paneGridStyle("axial") }}
-						onMouseUp={(e) => { smartFill.handleMouseUp(); boxSegment.handleMouseUp("axial")(e); }}>
+						onMouseUp={(e) => { smartFill.handleMouseUp(); boxSegment.handleMouseUp("axial")(e); lassoSegment.handleMouseUp("axial")(e); scribbleSegment.handleMouseUp("axial")(e); }}>
 						<div
-							className={`axial ${loading ? "" : "vp-pane vp-pane--axial"}${hoverIdentifyEnabled ? " vp-pane--hover-identify" : ""}${editMode === "smartfill" || morphPicker.picking ? " vp-pane--edit-cursor" : ""}`}
+                            className={`axial ${loading ? "" : "vp-pane vp-pane--axial"}${focusedPane.isPaneFocused("axial") ? " vp-pane--focused" : ""}${hoverIdentifyEnabled && !noSeg ? " vp-pane--hover-identify" : ""}${promptToolBusy ? " vp-pane--busy" : (activeToolbarTool && ["pointSegment", "boxSegment", "lassoSegment", "scribbleSegment"].includes(activeToolbarTool)) ? " vp-pane--edit-cursor" : (editMode === "smartfill" || morphPicker.picking) ? " vp-pane--edit-cursor" : ""}`}
 							data-label="Axial"
 							ref={axial_ref}
-							onClick={(e) => { handleMouseClick(e); pointSegment.handleClick("axial")(e); }}
+							onClick={(e) => { handleMouseClick(e); pointSegment.handleClick("axial")(e); lassoSegment.handleClick("axial")(e); scribbleSegment.handleClick("axial")(e); }}
 							onDoubleClick={activeDrawTool.handleDoubleClick("axial")}
 							onMouseDown={(e) => {
 								focusedPane.handleMouseDown("axial")();
@@ -4513,6 +5197,8 @@ const aiAvailableOrgans = useMemo(() => {
 								activeDrawTool.handleClick("axial")(e);
 								levelTracing.handleClick("axial")(e);
 								boxSegment.handleMouseDown("axial")(e);
+								lassoSegment.handleMouseDown("axial")(e);
+								scribbleSegment.handleMouseDown("axial")(e);
 							}}
 							onMouseMove={(e) => {
 								handlePaneHover("axial")(e);
@@ -4520,6 +5206,8 @@ const aiAvailableOrgans = useMemo(() => {
 								activeDrawTool.handleMouseMove("axial")(e);
 								levelTracing.handleMouseMove("axial")(e);
 								boxSegment.handleMouseMove("axial")(e);
+								lassoSegment.handleMouseMove("axial")(e);
+								scribbleSegment.handleMouseMove("axial")(e);
 							}}
 							onMouseLeave={handlePaneHoverLeave("axial")}
 							onWheel={focusedPane.handleWheel("axial")}
@@ -4582,12 +5270,12 @@ const aiAvailableOrgans = useMemo(() => {
 					<div
 						className="vp-pane-wrap"
 						style={{ ...panelStyle("sagittal"), ...paneGridStyle("sagittal") }}
-						onMouseUp={(e) => { smartFill.handleMouseUp(); boxSegment.handleMouseUp("sagittal")(e); }}>
+						onMouseUp={(e) => { smartFill.handleMouseUp(); boxSegment.handleMouseUp("sagittal")(e); lassoSegment.handleMouseUp("sagittal")(e); scribbleSegment.handleMouseUp("sagittal")(e); }}>
 					<div
-						className={`sagittal ${loading ? "" : "vp-pane vp-pane--sagittal"}${hoverIdentifyEnabled ? " vp-pane--hover-identify" : ""}${editMode === "smartfill" || morphPicker.picking ? " vp-pane--edit-cursor" : ""}`}
+                        className={`sagittal ${loading ? "" : "vp-pane vp-pane--sagittal"}${focusedPane.isPaneFocused("sagittal") ? " vp-pane--focused" : ""}${hoverIdentifyEnabled && !noSeg ? " vp-pane--hover-identify" : ""}${promptToolBusy ? " vp-pane--busy" : (activeToolbarTool && ["pointSegment", "boxSegment", "lassoSegment", "scribbleSegment"].includes(activeToolbarTool)) ? " vp-pane--edit-cursor" : (editMode === "smartfill" || morphPicker.picking) ? " vp-pane--edit-cursor" : ""}`}
 						data-label="Sagittal"
 						ref={sagittal_ref}
-						onClick={(e) => { handleMouseClick(e); pointSegment.handleClick("sagittal")(e); }}
+						onClick={(e) => { handleMouseClick(e); pointSegment.handleClick("sagittal")(e); lassoSegment.handleClick("sagittal")(e); scribbleSegment.handleClick("sagittal")(e); }}
 						onDoubleClick={activeDrawTool.handleDoubleClick("sagittal")}
 						onMouseDown={(e) => {
 							focusedPane.handleMouseDown("sagittal")();
@@ -4596,6 +5284,8 @@ const aiAvailableOrgans = useMemo(() => {
 							activeDrawTool.handleClick("sagittal")(e);
 							levelTracing.handleClick("sagittal")(e);
 							boxSegment.handleMouseDown("sagittal")(e);
+							lassoSegment.handleMouseDown("sagittal")(e);
+							scribbleSegment.handleMouseDown("sagittal")(e);
 						}}
 						onMouseMove={(e) => {
 							handlePaneHover("sagittal")(e);
@@ -4603,6 +5293,8 @@ const aiAvailableOrgans = useMemo(() => {
 							activeDrawTool.handleMouseMove("sagittal")(e);
 							levelTracing.handleMouseMove("sagittal")(e);
 							boxSegment.handleMouseMove("sagittal")(e);
+							lassoSegment.handleMouseMove("sagittal")(e);
+							scribbleSegment.handleMouseMove("sagittal")(e);
 						}}
 						onMouseLeave={handlePaneHoverLeave("sagittal")}
 						onWheel={focusedPane.handleWheel("sagittal")}
@@ -4666,12 +5358,12 @@ const aiAvailableOrgans = useMemo(() => {
 					<div
 						className="vp-pane-wrap"
 						style={{ ...panelStyle("coronal"), ...paneGridStyle("coronal") }}
-						onMouseUp={(e) => { smartFill.handleMouseUp(); boxSegment.handleMouseUp("coronal")(e); }}>
+						onMouseUp={(e) => { smartFill.handleMouseUp(); boxSegment.handleMouseUp("coronal")(e); lassoSegment.handleMouseUp("coronal")(e); scribbleSegment.handleMouseUp("coronal")(e); }}>
 					<div
-						className={`coronal ${loading ? "" : "vp-pane vp-pane--coronal"}${hoverIdentifyEnabled ? " vp-pane--hover-identify" : ""}${editMode === "smartfill" || morphPicker.picking ? " vp-pane--edit-cursor" : ""}`}
+                        className={`coronal ${loading ? "" : "vp-pane vp-pane--coronal"}${focusedPane.isPaneFocused("coronal") ? " vp-pane--focused" : ""}${hoverIdentifyEnabled && !noSeg ? " vp-pane--hover-identify" : ""}${promptToolBusy ? " vp-pane--busy" : (activeToolbarTool && ["pointSegment", "boxSegment", "lassoSegment", "scribbleSegment"].includes(activeToolbarTool)) ? " vp-pane--edit-cursor" : (editMode === "smartfill" || morphPicker.picking) ? " vp-pane--edit-cursor" : ""}`}
 						data-label="Coronal"
 						ref={coronal_ref}
-						onClick={(e) => { handleMouseClick(e); pointSegment.handleClick("coronal")(e); }}
+						onClick={(e) => { handleMouseClick(e); pointSegment.handleClick("coronal")(e); lassoSegment.handleClick("coronal")(e); scribbleSegment.handleClick("coronal")(e); }}
 						onDoubleClick={activeDrawTool.handleDoubleClick("coronal")}
 						onMouseDown={(e) => {
 							focusedPane.handleMouseDown("coronal")();
@@ -4680,8 +5372,8 @@ const aiAvailableOrgans = useMemo(() => {
 							activeDrawTool.handleClick("coronal")(e);
 							levelTracing.handleClick("coronal")(e);
 							boxSegment.handleMouseDown("coronal")(e);
-
-
+							lassoSegment.handleMouseDown("coronal")(e);
+							scribbleSegment.handleMouseDown("coronal")(e);
 						}}
 						onMouseMove={(e) => {
 							handlePaneHover("coronal")(e);
@@ -4689,6 +5381,8 @@ const aiAvailableOrgans = useMemo(() => {
 							activeDrawTool.handleMouseMove("coronal")(e);
 							levelTracing.handleMouseMove("coronal")(e);
 							boxSegment.handleMouseMove("coronal")(e);
+							lassoSegment.handleMouseMove("coronal")(e);
+							scribbleSegment.handleMouseMove("coronal")(e);
 						}}
 						onMouseLeave={handlePaneHoverLeave("coronal")}
 						onWheel={focusedPane.handleWheel("coronal")}
@@ -4762,7 +5456,7 @@ const aiAvailableOrgans = useMemo(() => {
 									// Shaded ray-cast rendering of the CT itself (Cornerstone VOLUME_3D).
 									<div className="vp-vol3d" ref={volume3DRef} />
 								)
-							) : isLocal ? (
+							) : noSeg ? (
 								// Meshes come from the case's segmentation on the server — a local
 								// DICOM scan has none.
 								<div className="vp-3d-empty">
@@ -4770,21 +5464,24 @@ const aiAvailableOrgans = useMemo(() => {
 									<span>(switch to Volume rendering above)</span>
 								</div>
 											) : (
-								<SegmentationMeshViewer caseId={caseId} isSession={!!sessionId && !pantsCase} crosshairMm={crosshairMm} checkState={meshCheckState} loading={loading} opacity={opacityValue} customOrgans={customOrgans} labelColorMap={labelColorMap} />
+								<SegmentationMeshViewer caseId={caseId} isSession={!!sessionId && !pantsCase} crosshairMm={crosshairMm} checkState={meshCheckState} loading={loading} opacity={opacityValue} customOrgans={customOrgans} editedOrgans={editedCatalogOrgans} maskRevisions={maskRevisions} labelColorMap={labelColorMap} onSwitchToVolume={() => setThreeDMode("volume")} />
 							)}
 						</div>
 						{!loading && (
 							<div className="vp-3dbar">
-								{!isLocal && (
+								<div className="vp-3dbar__modes" role="group" aria-label="3D rendering">
+								{!noSeg && (
 									<button
 										className={`vp-3dbar__btn ${threeDMode === "mesh" ? "is-active" : ""}`}
 										onClick={() => setThreeDMode("mesh")}
+										aria-pressed={threeDMode === "mesh"}
 									>
 										Meshes
 									</button>
 								)}
 								<button
 									className={`vp-3dbar__btn ${threeDMode === "volume" ? "is-active" : ""}`}
+									aria-pressed={threeDMode === "volume"}
 									onClick={() => {
 										setThreeDMode("volume");
 										sessionRef.current?.log("view", "Switched 3D pane to volume rendering");
@@ -4792,18 +5489,20 @@ const aiAvailableOrgans = useMemo(() => {
 								>
 									Volume
 								</button>
+								</div>
 								{threeDMode === "volume" && !volume3DFailed && (
-									<span className="vp-3dbar__presets">
+									<div className="vp-3dbar__presets" role="group" aria-label="Volume preset">
 										{volume3DPresets.map((preset) => (
 											<button
 												key={preset.name}
 												className={`vp-3dbar__btn vp-3dbar__btn--preset ${volumePreset === preset.name ? "is-active" : ""}`}
+												aria-pressed={volumePreset === preset.name}
 												onClick={() => setVolumePreset(preset.name)}
 											>
 												{preset.label}
 											</button>
 										))}
-									</span>
+									</div>
 								)}
 							</div>
 						)}
@@ -4848,7 +5547,7 @@ const aiAvailableOrgans = useMemo(() => {
 				</div>
 			)}
 
-			{showStats && (
+			{!noSeg && showStats && (
 				<div className="vp-stats">
 					<div className="vp-stats__head">
 						<span className="vp-panel__title">Organ Statistics</span>
@@ -5006,7 +5705,7 @@ const aiAvailableOrgans = useMemo(() => {
 				</div>
 			)}
 
-			{showMetadata && (
+			{!noSeg && showMetadata && (
 				<div className="vp-stats">
 					<div className="vp-stats__head">
 						<span className="vp-panel__title">Case Metadata</span>
@@ -5050,7 +5749,7 @@ const aiAvailableOrgans = useMemo(() => {
 				/>
 			)}
 			{/* Kept mounted (display toggles) so the chat history survives open/close. */}
-			{!soloChallenge && liveRoom?.metadata.mode !== "quiz" && <AISidebar
+			{!noSeg && !soloChallenge && liveRoom?.metadata.mode !== "quiz" && <AISidebar
 				open={showAISidebar}
 				onClose={() => setShowAISidebar(false)}
 				caseId={String(caseId)}
@@ -5078,19 +5777,24 @@ const aiAvailableOrgans = useMemo(() => {
 				never a window where the ribbon is up but painting would hit
 				the still-low-res segmentation grid. */}
 			{annotateHdLoading && (
-				<div className="vp-annotate-hd-overlay" role="status" aria-live="polite">
+				<div ref={hdOverlayRef} className="vp-annotate-hd-overlay" role="dialog" aria-modal="true" aria-label="Loading HD resolution">
 					<div className="vp-annotate-hd-overlay__spinner" aria-hidden="true" />
-					<div className="vp-annotate-hd-overlay__label">
-						Loading HD resolution{enhance.state === "streaming" && enhance.pct != null ? ` — ${enhance.pct}%` : "…"}
+					<div className="vp-annotate-hd-overlay__label" role="status" aria-live="polite">
+						Loading HD resolution{enhance.state === "streaming" && enhance.pct != null ? `: ${enhance.pct}%` : "…"}
 					</div>
+					<button
+						ref={hdCancelRef}
+						type="button"
+						className="vp-annotate-hd-overlay__cancel"
+						aria-label="Cancel HD loading"
+						onClick={cancelAnnotateHd}
+						style={{ marginTop: 14, padding: "7px 16px", borderRadius: 5, border: "1px solid rgba(255,255,255,0.35)", background: "transparent", color: "rgba(255,255,255,0.85)", fontFamily: "inherit", fontSize: 13, cursor: "pointer" }}
+					>Cancel</button>
 				</div>
 			)}
 			<AnnotationToolbar
 				open={showAnnotationToolbar}
-				// So the ribbon can draw its little pointer arrow back up to
-				// the pencil button that opened it (see the pointer-tracking
-				// effect in AnnotationToolbar.tsx).
-				anchorRef={annotatePencilRef}
+				disabled={promptToolBusy}
 				hasSegments={hasSegments}
 				hasActiveTarget={hasActiveTarget}
 				activeTool={activeToolbarTool}
@@ -5100,72 +5804,123 @@ const aiAvailableOrgans = useMemo(() => {
 				onDiameterPreviewChange={setBrushPreviewActive}
 				scissorsOptions={scissorsOptions}
 				onScissorsOptionsChange={setScissorsOptions}
+				// Polarized display: while Shift is held the ribbon shows the flipped
+				// value, so a click on Add/Remove has to store the inverse — that keeps
+				// what's on screen and what's stored agreeing once Shift is released.
+				aiNegative={effectiveAiNegative}
+				onAiNegativeChange={(v) => setAiNegative(shiftHeld ? !v : v)}
+				onAiCancel={handleAiToolCancel}
+				onAiCancelRun={handleAiAbort}
+				onRefineWithModel={handleRefineWithModel}
+				aiRunBusy={promptToolBusy}
 				renderFlyout={renderAnnotationFlyout}
 				scissorsPointCount={scissors.anchorsCanvas.length}
 				onScissorsCancel={scissors.cancel}
 				targetKey={activeCatalogOrganId ?? activeSegment}
-				popupRef={annotationPopupRef}
-				popupDragRef={annotationPopupDragRef}
-				popupMinRef={annotationPopupMinRef}
-				sliceJumpRef={sliceJumpWrapRef}
-			/>
-			{/* Point/box-segment SUCCESS/ERROR overlay. Reuses the exact same centered
-			    GuidedStepModal (blurred backdrop + "Got it") that Copy across
-			    slices/Fill between slices use for their own success step,
-			    rather than a small bottom-of-screen pill — consistent with
-			    every other guided-flow tool's confirmation. Rendered once
-			    globally (not per-pane, since a point-prompt submit doesn't
-			    stay anchored to one pane the way a box-drag does). */}
-			{(pointSegment.status === "success" || pointSegment.status === "error" ||
-			  boxSegment.status === "success" || boxSegment.status === "error") && (() => {
-				const active =
-					pointSegment.status === "success" || pointSegment.status === "error"
-						? pointSegment
-						: boxSegment;
-				return (
-					<GuidedStepModal
-						title={active.status === "success" ? "Success" : "No change"}
-						instruction={active.statusMessage ?? ""}
-						primaryLabel="Got it"
-						onPrimary={active.dismissStatus}
-					/>
-				);
-			})()}
-			<SegmentsPopup
-				open={showAnnotationToolbar}
-				segments={customOrgans}
-				colors={segmentColorsHex}
-				visibility={segmentVisibility}
-				activeSegmentId={activeSegment}
-				onSelect={(id) => {
-					setActiveSegment(id);
-					setActiveCatalogOrganId(null);
-					if (id != null) jumpCrosshairToSegmentCentroid(id);
-				}}
-				onRename={handleRenameSegment}
+				// Level 1 history/save — the very same handlers the main toolbar's
+				// own Undo/Redo/Save buttons call, so the two can't disagree.
+				onUndo={() => (liveRoom ? liveRoom.requestUndo() : handleUndo())}
+				onRedo={() => redoMaskEdit()}
+				onSave={() => { void triggerSave(); }}
+				saveLabel={isDatasetScan ? "Save to computer" : undefined}
+				canUndo={!collaborationDisabled}
+				canRedo={!liveRoom}
+				isSaving={isSaving}
+				saveStatus={saveState.status}
+				saveError={saveState.status === "error" ? saveState.message : undefined}
+				onRetrySave={() => { void triggerSave(); }}
+				onSaveShared={sharedEligible && sharedStatus?.supported && sharedStatus.can_override ? () => { void handleSharedSave(); } : undefined}
+				sharedSaveStatus={sharedSave.status}
+				sharedSaveError={sharedSave.error}
+				/* State machine input: does the targeted structure already have a mask? */
+				hasTargetSegmentation={hasTargetSegmentation}
+				/* Selection and structure management share one searchable control. */
+				structures={toolbarStructures}
+				activeStructureId={activeCatalogOrganId ?? activeSegment}
+				onSelectStructure={handleSelectStructure}
+				colors={Object.fromEntries(toolbarStructures.map(({ id }) => [id, segmentColorsHex[id] ?? colorToHex(labelColorMap[id] ?? [56, 189, 248, 255])]))}
+				managedStructureIds={customOrgans.map(({ id }) => id)}
+				onCreateStructure={handleCreateClass}
+				onRenameStructure={handleRenameSegment}
 				onColorChange={handleSegmentColorChange}
-				onToggleVisibility={handleToggleSegmentVisibility}
-				onDelete={handleDeleteSegment}
-				onCreate={handleCreateClass}
-				organCatalog={organCatalog}
-				activeCatalogOrganId={activeCatalogOrganId}
-				onSelectCatalogOrgan={handleSelectCatalogOrgan}
-				containerRef={annotationPopupRef}
-				dragHandleRef={annotationPopupDragRef}
-				minButtonRef={annotationPopupMinRef}
+				onDeleteStructure={handleDeleteSegment}
 				showOnlyTargetMask={showOnlyTargetMask}
 				onShowOnlyTargetMaskChange={setShowOnlyTargetMask}
-				hasActiveTarget={hasActiveTarget}
+				visibility={Object.fromEntries(customOrgans.map(({ id }) => [id, !!checkState[id]]))}
+				onToggleVisibility={(id) => setCheckState((previous) => {
+					const next = [...previous];
+					next[id] = !next[id];
+					return next;
+				})}
 			/>
+			{/* AI prompt tools: SUCCESS is a small transient toast (auto-dismisses
+			    after ~1.8s — see the sticky-tools effect above) since the tool now
+			    stays armed for repeated annotations and a blocking "Got it" modal
+			    after every click would wreck that flow. ERROR keeps the centered
+			    GuidedStepModal ("No change" / failure details) until acknowledged.
+			    Rendered once globally (not per-pane, since a point-prompt submit
+			    doesn't stay anchored to one pane the way a box-drag does). */}
+			{promptToolBusy && (() => {
+				// Plain-English tool name from the same TOOL_INFO table the ribbon and
+				// its flyouts use, not TOOL_DEFS' internal label — the pill used to
+				// read "AI Click to segment…" while the menu that started it said
+				// just "Click".
+				const bus = activeToolbarTool && isAiTool(activeToolbarTool)
+					? TOOL_INFO[activeToolbarTool].label
+					: null;
+				return (
+					<div className="vp-ai-busy-pill" role="status" aria-live="polite">
+						<span className="vp-ai-busy-pill__dot" aria-hidden="true" />
+						<span className="vp-ai-busy-pill__label">{bus ? `${bus} — segmenting…` : "Segmenting…"}</span>
+						<button
+							type="button"
+							className="vp-ai-busy-pill__stop"
+							onClick={handleAiAbort}
+							title="Stop this AI step (Esc)"
+						>
+							Stop
+						</button>
+					</div>
+				);
+			})()}
+			{[pointSegment, boxSegment, lassoSegment, scribbleSegment].some((segment) => segment.thickSliceWarning) && (
+				<div className="vp-ai-toast vp-ai-toast--notice" role="status" aria-live="polite">
+					This CT has thick slices; interactive prompts may be less precise through the slice direction.
+				</div>
+			)}
+			{(() => {
+				const errored = [pointSegment, boxSegment, lassoSegment, scribbleSegment].filter(s => s.status === "error");
+				const succeeded = [pointSegment, boxSegment, lassoSegment, scribbleSegment].filter(s => s.status === "success");
+				const active = errored[0] ?? succeeded[0];
+				if (!active) return null;
+				if (active.status === "error") {
+					return (
+						<GuidedStepModal
+							title="No change"
+							instruction={active.statusMessage ?? ""}
+							primaryLabel="Got it"
+							onPrimary={active.dismissStatus}
+						/>
+					);
+				}
+				return (
+					<div className="vp-ai-toast" role="status" aria-live="polite">
+						{active.statusMessage ?? "Segmentation updated."}
+					</div>
+				);
+			})()}
 			{/* A failed or stalled volume must never leave a reader on a black screen. */}
 			{dicomError && (
-				<div className="vp-loading" role="alert">
+				<div className="vp-loading" role="alert" ref={loadErrorRef}>
 					<div className="flex flex-col items-center gap-4" style={{ maxWidth: 420, textAlign: "center" }}>
-						<div className="vp-loading__text">{dicomError}</div>
+						<div className="vp-loading__text vp-loading__text--message">{dicomError}</div>
 						{isLocal ? (
-							<button className="vp-btn" onClick={() => { window.location.href = "/upload"; }}>
-								Back to upload
-							</button>
+							<button className="vp-btn" onClick={() => { window.location.href = "/upload"; }}>Back to upload</button>
+						) : sessionId ? (
+							<div className="flex gap-3">
+								<button className="vp-btn" onClick={() => { window.location.reload(); }}>Retry</button>
+								<button className="vp-btn" onClick={() => { window.location.href = "/upload"; }}>Back to upload</button>
+							</div>
 						) : (
 							<div className="flex gap-3">
 								<button className="vp-btn" onClick={() => { window.location.reload(); }}>
@@ -5192,6 +5947,8 @@ const aiAvailableOrgans = useMemo(() => {
 				<SessionSummary
 					result={sessionResult}
 					measurements={sessionMeasurements}
+					saved={sessionSaved}
+					onSaved={() => setSessionSaved(true)}
 					onDiscard={() => setSessionResult(null)}
 				/>
 			)}
@@ -5220,6 +5977,8 @@ const aiAvailableOrgans = useMemo(() => {
 					onClose={() => setShowLiveRoomCreate(false)}
 				/>
 			)}
+
+			<ShortcutSheet open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
 
 			{liveRoom?.connectionState === "expired" && (
 				<div className="lr-room-ended" role="alert">
