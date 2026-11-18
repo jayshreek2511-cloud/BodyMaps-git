@@ -824,19 +824,27 @@ def test_unknown_plan_is_rejected(client):
     assert client.post("/api/me/plan", json={}).status_code == 400
 
 
-def test_local_auto_signin(client, monkeypatch):
-    # The shared client deliberately uses a nonlocal address for rate-limit tests.
-    # This opt-in feature must instead be exercised from an actual loopback client.
+def test_dev_bypass_auth(client, monkeypatch):
+    # LOCAL DEV ONLY: the helper requires a loopback caller and explicit dev flags.
     client.environ_base["REMOTE_ADDR"] = "127.0.0.1"
     assert client.get("/api/auth/me").status_code == 401
-    monkeypatch.setenv("BODYMAPS_LOCAL_AUTO_SIGNIN", "true")
+    monkeypatch.setenv("DEV_BYPASS_AUTH", "1")
+    monkeypatch.setenv("FLASK_DEBUG", "1")
     first = client.get("/api/auth/me")
     assert first.status_code == 200
     user = first.get_json()["user"]
     assert user["email"] == "developer@bodymaps.local"
+    assert user["name"] == "Local Developer"
     assert client.get("/api/auth/me").get_json()["user"]["id"] == user["id"]
-    monkeypatch.setenv("BODYMAPS_LOCAL_AUTO_SIGNIN", "false")
+    monkeypatch.setenv("DEV_BYPASS_AUTH", "0")
     client.delete_cookie("bm_session")
+    assert client.get("/api/auth/me").status_code == 401
+
+
+def test_dev_bypass_requires_development_mode(client, monkeypatch):
+    client.environ_base["REMOTE_ADDR"] = "127.0.0.1"
+    monkeypatch.setenv("DEV_BYPASS_AUTH", "1")
+    monkeypatch.setenv("FLASK_DEBUG", "0")
     assert client.get("/api/auth/me").status_code == 401
 
 
@@ -845,13 +853,15 @@ def test_local_auto_signin(client, monkeypatch):
     {"environ_overrides": {"REMOTE_ADDR": "10.0.0.2"}},
     {"headers": {"Origin": "https://example.com"}},
 ])
-def test_local_auto_signin_rejects_nonlocal_requests(client, monkeypatch, kwargs):
-    monkeypatch.setenv("BODYMAPS_LOCAL_AUTO_SIGNIN", "true")
+def test_dev_bypass_rejects_nonlocal_requests(client, monkeypatch, kwargs):
+    monkeypatch.setenv("DEV_BYPASS_AUTH", "1")
+    monkeypatch.setenv("FLASK_DEBUG", "1")
     assert client.get("/api/auth/me", **kwargs).status_code == 401
 
 
-def test_local_auto_signin_rejects_proxy_and_remote_database(client, monkeypatch):
-    monkeypatch.setenv("BODYMAPS_LOCAL_AUTO_SIGNIN", "true")
+def test_dev_bypass_rejects_proxy_and_remote_database(client, monkeypatch):
+    monkeypatch.setenv("DEV_BYPASS_AUTH", "1")
+    monkeypatch.setenv("FLASK_DEBUG", "1")
     monkeypatch.setenv("TRUST_PROXY", "true")
     assert client.get("/api/auth/me").status_code == 401
     monkeypatch.setenv("TRUST_PROXY", "false")
@@ -860,11 +870,12 @@ def test_local_auto_signin_rejects_proxy_and_remote_database(client, monkeypatch
     assert client.get("/api/auth/me").status_code == 401
 
 
-def test_normal_session_takes_precedence_over_local_account(client, monkeypatch):
+def test_dev_bypass_identity_is_used_in_local_mode(client, monkeypatch):
+    client.environ_base["REMOTE_ADDR"] = "127.0.0.1"
     client.post("/api/auth/register", json={"email": "normal@example.test", "password": "password1"})
-    monkeypatch.setenv("BODYMAPS_LOCAL_AUTO_SIGNIN", "true")
-    assert client.get("/api/auth/me").get_json()["user"]["email"] == "normal@example.test"
-
+    monkeypatch.setenv("DEV_BYPASS_AUTH", "1")
+    monkeypatch.setenv("FLASK_DEBUG", "1")
+    assert client.get("/api/auth/me").get_json()["user"]["email"] == "developer@bodymaps.local"
 
 
 # ---- annotator invitation codes ------------------------------------------------------------------
