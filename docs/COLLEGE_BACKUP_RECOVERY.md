@@ -25,7 +25,7 @@ The historical `annotation-qa` topic branch is preserved as `backup/college-2026
 
 Use Node.js/npm compatible with the committed Vite project and Python 3.11 for the Flask backend. The exact dependency manifests are `PanTS-Demo/package.json`, `flask-server/requirements.txt`, `annotation_qa/requirements.txt`, and the sanitized `flask-server/.env.example`.
 
-In one terminal, create a Python environment, install `flask-server/requirements.txt`, copy `flask-server/.env.example` to the ignored `flask-server/.env`, and set local-only dataset/database/service configuration there. Start from `flask-server` with `python app.py`; the development app should remain bound to loopback. Never copy credentials or private environment files into Git.
+In one terminal, create a Python environment, install `flask-server/requirements.txt`, copy `flask-server/.env.example` to the ignored `flask-server/.env`, and set local-only dataset/database/service configuration there. Add `PANTS_PATH` locally (it is not listed in the example template); never commit this file. Start from `flask-server` with `python app.py`; the development app should remain bound to loopback. Never copy credentials or private environment files into Git.
 
 In a second terminal, install frontend dependencies from `PanTS-Demo` with the package manager and lockfile available in that checkout, then run `npm run dev -- --host 127.0.0.1 --port 5173` (or the project's equivalent). The frontend checks are `npm run typecheck` and `npm test`.
 
@@ -50,3 +50,4 @@ All automated correction candidates remain `REVIEW_REQUIRED` unless independent 
 ## What this Git backup can and cannot restore
 
 Git restores the committed source, tests, preserved branch history, and sanitized setup notes. It does not restore the local CT/label datasets, model checkpoints, MCP/API credentials, SQLite database, ignored `.env` files, generated review packages, unique research outputs, or the installed GPU environment. Those require a separate approved, access-controlled backup or re-provisioning process. Keep sensitive research artifacts on approved storage; do not upload them to this public repository.
+

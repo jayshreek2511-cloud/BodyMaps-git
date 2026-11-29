@@ -36,11 +36,14 @@ The destination's pre-existing `annotation-qa` head was `e76602299a2df19b4343ef9
 
 The Git commit audit excluded ignored environment files, the local SQLite database backup, GPU virtual environments, the synthetic MCP run output folder, all research data/results, and all model/checkpoint directories. A source file-extension audit found no staged NIfTI, DICOM, mask, prediction, CSV-result, database, model-weight, archive, or generated-image files. The source-text scanner found no credential-shaped literal in the copied Desktop snapshot; environment values were never read into output.
 
+The remote branch-tree scan found only the tracked development/test/example environment filenames (`PanTS-Demo/.env.development`, `PanTS-Demo/.env.test`, `flask-server/.env.example`); a credential-shaped-literal scan found no matches. No ignored local `.env` or `.env.local` file was staged.
+
 The local PanTS data and experiment outputs include unique scientific results that cannot be reconstructed from Git alone. CTs, labels, predictions, metrics, prompt histories, review panels, and checkpoints remain on the college computer and require a separately authorized secure backup. This public Git repository is not an approved destination for them.
 
 ## Recovery limits
 
 This Git backup is sufficient to recover the committed development source and its branch structure. It is not sufficient by itself to recreate the working GPU/MCP environment or rerun real-data experiments: local datasets, checkpoint files, environment settings/credentials, and prior output artifacts are absent. See `COLLEGE_BACKUP_RECOVERY.md` for setup boundaries and recovery steps.
+
 
 
 
