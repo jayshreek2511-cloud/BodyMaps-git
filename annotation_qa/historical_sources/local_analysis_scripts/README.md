@@ -1,0 +1,3 @@
+# Local analysis script copies
+
+Source-only copies of nine custom analysis/inference scripts found in the local PanTS research workspace: five audit utilities, the float32 SegAE experiment runner, and three DART inspection/postprocessing helpers. Original files were not changed. Outputs, datasets, labels, predictions, review records, and model files remain outside this repository. The official DART-Seg and SegAE model source repositories were not copied; they can be recovered from their public upstream sources, while model weights remain local. These scripts require separately authorized data and are not self-contained reproduction packages.
