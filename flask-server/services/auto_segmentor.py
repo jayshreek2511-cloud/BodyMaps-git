@@ -8,6 +8,7 @@ import shlex
 import shutil
 import threading
 from dotenv import load_dotenv
+from label_ids import PUBLISHED_PANTS_LABELS
 
 # Load environment variables
 load_dotenv()
@@ -265,21 +266,12 @@ def run_auto_segmentation(input_path, session_dir, model, session_id=None, on_st
 
 
 # Viewer label scheme (constants.ts segmentation_categories, 1-indexed)
-_VIEWER_LABELS = {
-    "adrenal_gland_left": 1, "adrenal_gland_right": 2, "aorta": 3,
-    "bladder": 4, "celiac_artery": 5, "colon": 6, "common_bile_duct": 7,
-    "duodenum": 8, "femur_left": 9, "femur_right": 10, "gall_bladder": 11,
-    "kidney_left": 12, "kidney_right": 13, "liver": 14,
-    "lung_left": 15, "lung_right": 16, "pancreas": 17,
-    "pancreas_body": 18, "pancreas_head": 19, "pancreas_tail": 20,
-    "pancreatic_duct": 21, "pancreatic_lesion": 22, "postcava": 23,
-    "prostate": 24, "spleen": 25, "stomach": 26,
-    "superior_mesenteric_artery": 27, "veins": 28,
-    # extended labels for full ePAI output
+_VIEWER_LABELS = {name: label_id for label_id, name in PUBLISHED_PANTS_LABELS.items()}
+_VIEWER_LABELS.update({
+    # Existing application extensions; these are not published PanTS IDs.
     "intestine": 29, "renal_vein_left": 30, "renal_vein_right": 31, "cbd_stent": 32,
-    # LesionSegmenter extra lesion classes (pancreatic_lesion already at 22)
     "liver_lesion": 33, "kidney_lesion": 34, "colon_lesion": 35,
-}
+})
 
 # ePAI model label → viewer label (all 25 classes from dataset.json)
 _EPAI_TO_VIEWER = {

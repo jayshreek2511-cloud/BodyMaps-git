@@ -28,6 +28,21 @@ from services.ollama_client import (
 from services import ai_reasoning
 from services import lesion_grounding
 from services.segmentation_metrics import calculate_session_metrics
+from services.p1_nninteractive_demo import (
+    RefinementDemoError,
+    mask_nifti_bytes as p1_refinement_nifti_bytes,
+    mesh_glb_bytes as p1_refinement_mesh_bytes,
+    refinement_info as build_p1_refinement_info,
+    resolve_refinement_assets,
+)
+from services.p1_demo_candidates import (
+    DemoCandidateError,
+    candidate_info as build_p1_demo_info,
+    display_nifti_bytes as p1_demo_display_bytes,
+    reference_display_nifti_bytes as p1_demo_reference_display_bytes,
+    get_or_build_mesh as get_p1_demo_mesh,
+    resolve_assets as resolve_p1_demo_assets,
+)
 from services.search_ranking import rank_quality_results, select_balanced_tumor_results
 from services.site_normalization import site_country_label, split_site_codes
 from models.application_session import ApplicationSession
@@ -2092,7 +2107,7 @@ async def get_segmentations(combined_labels_id):
                 f"{get_panTS_id(secure_filename(combined_labels_id))}_combined_labels_uint8.nii.gz",
             )
             if not os.path.exists(converted_path):
-                print("⚠️ Detected float label map, converting to uint8 for Cornerstone compatibility...")
+                print("Detected float label map; converting to uint8 for Cornerstone compatibility...")
                 raw = np.asanyarray(img.dataobj)
                 data = np.rint(raw).astype(np.uint8)
 
@@ -2104,8 +2119,162 @@ async def get_segmentations(combined_labels_id):
         return _serve_dataset_volume(serve_path)
 
     except Exception as e:
-        print(f"❌ [get-segmentations ERROR] {e}")
+        print(f"[get-segmentations ERROR] {e}")
         return jsonify({"error": str(e)}), 500
+
+
+def _p1_demo_loopback_only():
+    # Do not trust forwarded headers: only requests whose socket peer is loopback can access these demo assets.
+    return request.remote_addr in {"127.0.0.1", "::1", "::ffff:127.0.0.1"}
+
+
+def _p1_demo_assets_or_response(case_id, organ):
+    if not _p1_demo_loopback_only():
+        return None, (jsonify({"error": "The Phase 6.9 demo is available only from this computer."}), 403)
+    if not Constants.PANTS_PATH:
+        return None, (jsonify({"error": "PANTS_PATH is not configured."}), 503)
+    try:
+        return resolve_p1_demo_assets(case_id, organ, Constants.PANTS_PATH), None
+    except DemoCandidateError as error:
+        return None, (jsonify({"error": str(error)}), 404)
+    except Exception:
+        current_app.logger.exception("P1 demo provenance validation failed")
+        return None, (jsonify({"error": "Candidate provenance or geometry validation failed."}), 409)
+
+
+def _p1_refinement_assets_or_response(case_id, organ):
+    if not _p1_demo_loopback_only():
+        return None, (jsonify({"error": "The P1 refinement demo is available only from this computer."}), 403)
+    if not Constants.PANTS_PATH:
+        return None, (jsonify({"error": "PANTS_PATH is not configured."}), 503)
+    try:
+        return resolve_refinement_assets(case_id, organ, site_root=Constants.PANTS_PATH), None
+    except RefinementDemoError as error:
+        return None, (jsonify({"error": str(error)}), 404)
+    except Exception:
+        current_app.logger.exception("P1 nnInteractive refinement validation failed")
+        return None, (jsonify({"error": "Refinement provenance or CT geometry validation failed."}), 409)
+
+
+@api_blueprint.route("/p1-refinement/<case_id>/<organ>/info", methods=["GET"])
+def get_p1_refinement_info(case_id, organ):
+    assets, response = _p1_refinement_assets_or_response(case_id, organ)
+    if response:
+        return response
+    base = f"/api/p1-refinement/{assets.case_id}/{assets.organ}"
+    try:
+        payload = build_p1_refinement_info(assets, base_url=base)
+    except Exception:
+        current_app.logger.exception("P1 nnInteractive refinement info generation failed")
+        return jsonify({"error": "Refinement display metadata could not be verified."}), 409
+    result = jsonify(payload)
+    result.headers["Cache-Control"] = "no-store"
+    return result
+
+
+@api_blueprint.route("/p1-refinement/<case_id>/<organ>/<kind>.nii", methods=["GET"])
+def get_p1_refinement_mask(case_id, organ, kind):
+    if kind not in {"original", "candidate", "nninteractive"}:
+        return jsonify({"error": "Unknown refinement mask layer."}), 404
+    assets, response = _p1_refinement_assets_or_response(case_id, organ)
+    if response:
+        return response
+    try:
+        payload = p1_refinement_nifti_bytes(assets, kind)
+    except RefinementDemoError as error:
+        return jsonify({"error": str(error)}), 404
+    except Exception:
+        current_app.logger.exception("P1 nnInteractive mask response failed")
+        return jsonify({"error": "Refinement mask could not be serialized."}), 409
+    result = send_file(BytesIO(payload), mimetype="application/octet-stream", download_name=f"{kind}.nii", conditional=False)
+    result.headers["Cache-Control"] = "no-store"
+    result.headers["X-Content-Type-Options"] = "nosniff"
+    return result
+
+
+@api_blueprint.route("/p1-refinement/<case_id>/<organ>/mesh/<kind>.glb", methods=["GET"])
+def get_p1_refinement_mesh(case_id, organ, kind):
+    if kind not in {"original", "candidate", "nninteractive"}:
+        return jsonify({"error": "Unknown refinement mesh layer."}), 404
+    assets, response = _p1_refinement_assets_or_response(case_id, organ)
+    if response:
+        return response
+    try:
+        payload = p1_refinement_mesh_bytes(assets, kind)
+    except RefinementDemoError as error:
+        return jsonify({"error": str(error)}), 404
+    except Exception:
+        current_app.logger.exception("P1 nnInteractive mesh generation failed")
+        return jsonify({"error": "Refinement mesh could not be generated."}), 409
+    if payload is None:
+        return jsonify({"error": "This refinement mask is empty."}), 404
+    result = send_file(BytesIO(payload), mimetype="model/gltf-binary", download_name=f"{kind}.glb", conditional=False)
+    result.headers["Cache-Control"] = "no-store"
+    return result
+
+@api_blueprint.route("/p1-demo/<case_id>/<organ>/info", methods=["GET"])
+def get_p1_demo_candidate_info(case_id, organ):
+    assets, response = _p1_demo_assets_or_response(case_id, organ)
+    if response:
+        return response
+    base = f"/api/p1-demo/{assets.case_id}/{assets.organ}"
+    try:
+        payload = build_p1_demo_info(assets, display_url=f"{base}/display.nii", mesh_base_url=f"{base}/mesh")
+    except Exception:
+        current_app.logger.exception("P1 demo info generation failed")
+        return jsonify({"error": "Candidate display metadata could not be verified."}), 409
+    result = jsonify(payload)
+    result.headers["Cache-Control"] = "no-store"
+    return result
+
+
+@api_blueprint.route("/p1-demo/<case_id>/<organ>/display.nii", methods=["GET"])
+def get_p1_demo_candidate_display(case_id, organ):
+    assets, response = _p1_demo_assets_or_response(case_id, organ)
+    if response:
+        return response
+    try:
+        payload = p1_demo_display_bytes(assets)
+    except Exception:
+        current_app.logger.exception("P1 demo display-mask validation failed")
+        return jsonify({"error": "Candidate and reference grids could not be validated."}), 409
+    result = send_file(BytesIO(payload), mimetype="application/octet-stream", download_name="dartseg_candidate_display.nii", conditional=False)
+    result.headers["Cache-Control"] = "no-store"
+    result.headers["X-Content-Type-Options"] = "nosniff"
+    return result
+
+
+@api_blueprint.route("/p1-demo/<case_id>/<organ>/reference.nii", methods=["GET"])
+def get_p1_demo_reference_display(case_id, organ):
+    assets, response = _p1_demo_assets_or_response(case_id, organ)
+    if response:
+        return response
+    try:
+        payload = p1_demo_reference_display_bytes(assets)
+    except Exception:
+        current_app.logger.exception("P1 demo reference display-mask validation failed")
+        return jsonify({"error": "The original reference mask could not be validated."}), 409
+    result = send_file(BytesIO(payload), mimetype="application/octet-stream", download_name="pants_reference_display.nii", conditional=False)
+    result.headers["Cache-Control"] = "no-store"
+    result.headers["X-Content-Type-Options"] = "nosniff"
+    return result
+
+
+@api_blueprint.route("/p1-demo/<case_id>/<organ>/mesh/<which>.glb", methods=["GET"])
+def get_p1_demo_candidate_mesh(case_id, organ, which):
+    assets, response = _p1_demo_assets_or_response(case_id, organ)
+    if response:
+        return response
+    if which not in {"candidate", "conflicts", "reference"}:
+        return jsonify({"error": "Unknown candidate mesh layer."}), 404
+    try:
+        path = get_p1_demo_mesh(assets, which)
+    except Exception:
+        current_app.logger.exception("P1 demo mesh generation failed")
+        return jsonify({"error": "Candidate mesh could not be generated from the verified mask."}), 409
+    if path is None:
+        return jsonify({"error": "This candidate has no voxels in the requested mesh layer."}), 404
+    return send_file(path, mimetype="model/gltf-binary", conditional=True)
 
 
 @api_blueprint.route('/download/<id>', methods=['GET'])
@@ -7723,7 +7892,9 @@ def interactive_segment(case_id):
         return jsonify(_ANALYSIS_BUSY_RESPONSE[0]), _ANALYSIS_BUSY_RESPONSE[1]
     try:
         import numpy as np
-        from services.advanced_analysis import segment_from_prompt, SegmentError
+        from services.advanced_analysis import segment_from_prompt, segment_from_browser_prompt, SegmentError
+        if request.content_length and request.content_length > 512 * 1024 * 1024:
+            return jsonify({"error": "Interactive prompt payload is too large.", "reason": "bad_request"}), 413
         body = request.get_json(force=True, silent=True) or {}
         low = (body.get("res") or "low").lower() == "low"
         ct_path = _case_ct_path(case_id, low=low)
@@ -7734,7 +7905,15 @@ def interactive_segment(case_id):
         ct_obj, ct = _load_ct_cached(ct_path, case_key)
 
         try:
-            mask, engine = segment_from_prompt(ct, ct_obj.affine, body, case_key=case_key)
+            if body.get("session_token") is not None:
+                from services.p1_corrections import decode_baseline_b64
+                token = body.get("session_token")
+                if not isinstance(token, str) or not token or len(token) > 128:
+                    return jsonify({"error": "Invalid prompt session token.", "reason": "bad_request"}), 400
+                body["initial_seg"] = decode_baseline_b64(body.get("initial_seg_gz_b64"), tuple(ct.shape))
+                mask, engine = segment_from_browser_prompt(ct, ct_obj.affine, body, case_key=case_key)
+            else:
+                mask, engine = segment_from_prompt(ct, ct_obj.affine, body, case_key=case_key)
         except SegmentError as se:
             _REASON_STATUS = {
                 "server_unreachable": 503,
@@ -7743,28 +7922,161 @@ def interactive_segment(case_id):
                 "empty_mask":         422,
                 "resolution_mismatch": 409,
             }
-            status = _REASON_STATUS.get(se.reason, 500)
+            status = 409 if se.reason == "session_expired" and body.get("session_token") else _REASON_STATUS.get(se.reason, 500)
             print(f"[interactive_segment] SegmentError reason={se.reason}: {se.detail}")
-            return jsonify({"error": str(se), "reason": se.reason}), status
+            error_body = {"error": str(se), "reason": se.reason}
+            if status == 409:
+                error_body["code"] = "session_lost"
+            response = jsonify(error_body)
+            if body.get("session_token"):
+                response.headers["X-Prompt-Session"] = "none"
+            return response, status
 
-        out = nib.Nifti1Image(mask, ct_obj.affine, ct_obj.header)
-        out.header.set_data_dtype('uint8')
-        # nibabel serializes an uncompressed .nii to bytes; gzip it ourselves.
-        import gzip as _gzip
-        gz = _gzip.compress(out.to_bytes())
+        from services.p1_corrections import nifti_gzip_bytes
+        gz = nifti_gzip_bytes(mask, ct_obj)
         resp = make_response(gz)
         resp.headers['Content-Type'] = 'application/gzip'
         resp.headers['X-Mask-Voxels'] = str(int(mask.sum()))
         resp.headers['X-Engine-Used'] = engine
+        if body.get("session_token"):
+            from services.nninteractive_predictor import session_is_active
+            resp.headers['X-Prompt-Session'] = 'active' if session_is_active(body["session_token"]) else 'none'
+        else:
+            resp.headers['X-Prompt-Session'] = 'none'
         resp.headers['Cross-Origin-Resource-Policy'] = 'cross-origin'
         return resp
     except ValueError as ve:
-        return jsonify({"error": str(ve), "reason": "bad_request"}), 400
+        response = jsonify({"error": str(ve), "reason": "bad_request"})
+        if 'body' in locals() and body.get("session_token"):
+            response.headers["X-Prompt-Session"] = "none"
+        return response, 400
     except Exception as error:
         print("[interactive_segment error]", type(error).__name__, error)
-        return jsonify({"error": "Interactive segmentation failed.", "reason": "server_unreachable"}), 500
+        response = jsonify({"error": "Interactive segmentation failed.", "reason": "server_unreachable"})
+        if 'body' in locals() and body.get("session_token"):
+            response.headers["X-Prompt-Session"] = "none"
+        return response, 500
     finally:
         _ANALYSIS_SLOTS.release()
+
+
+@api_blueprint.route('/interactive-segment/<case_id>/release', methods=['POST'])
+def release_interactive_segment(case_id):
+    try:
+        safe_id = _safe_case_id(case_id)
+        body = request.get_json(silent=True) or {}
+        token = body.get("session_token")
+        if not isinstance(token, str) or not token or len(token) > 128:
+            return jsonify({"error": "Invalid prompt session token."}), 400
+        res = body.get("res", "low")
+        if res not in {"low", "full"}:
+            return jsonify({"error": "Resolution must be 'low' or 'full'."}), 400
+        from services.nninteractive_predictor import release_prompt_session
+        case_key = f"{safe_id}:{'low' if res == 'low' else 'full'}"
+        released = release_prompt_session(token, case_key, body.get("segment_label"))
+        response = jsonify({"released": bool(released)})
+        response.headers["X-Prompt-Session"] = "none"
+        return response
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except Exception as exc:
+        print("[interactive release error]", type(exc).__name__, exc)
+        return jsonify({"error": "Could not release the interactive session."}), 500
+
+
+@api_blueprint.route('/interactive-segment/<case_id>/sync', methods=['POST'])
+def sync_interactive_segment(case_id):
+    if not _ANALYSIS_SLOTS.acquire(blocking=False):
+        return jsonify(_ANALYSIS_BUSY_RESPONSE[0]), _ANALYSIS_BUSY_RESPONSE[1]
+    try:
+        from services.advanced_analysis import sync_browser_prompt_session, SegmentError
+        from services.p1_corrections import decode_baseline_b64
+        safe_id = _safe_case_id(case_id)
+        if request.content_length and request.content_length > 512 * 1024 * 1024:
+            return jsonify({"error": "Prompt replay payload is too large."}), 413
+        body = request.get_json(force=True, silent=True) or {}
+        token = body.get("session_token")
+        if not isinstance(token, str) or not token or len(token) > 128:
+            return jsonify({"error": "Invalid prompt session token."}), 400
+        low = (body.get("res") or "low").lower() == "low"
+        ct_path = _case_ct_path(safe_id, low=low)
+        if not os.path.exists(ct_path):
+            return jsonify({"error": "CT not found for this case.", "reason": "server_unreachable"}), 404
+        case_key = f"{safe_id}:{'low' if low else 'full'}"
+        ct_obj, ct = _load_ct_cached(ct_path, case_key)
+        baseline = decode_baseline_b64(body.get("initial_seg_gz_b64"), tuple(ct.shape))
+        try:
+            sync_browser_prompt_session(ct, ct_obj.affine, case_key, token,
+                body.get("segment_label"), baseline, body.get("active_prompts", []))
+        except SegmentError as exc:
+            response = jsonify({"error": str(exc), "reason": exc.reason,
+                                **({"code": "session_lost"} if exc.reason == "session_expired" else {})})
+            response.headers["X-Prompt-Session"] = "none" if exc.reason == "session_expired" else "active"
+            return response, 409 if exc.reason == "session_expired" else 503
+        response = jsonify({"synced": True})
+        response.headers["X-Prompt-Session"] = "active"
+        return response
+    except ValueError as exc:
+        return jsonify({"error": str(exc), "reason": "bad_request"}), 400
+    except Exception as exc:
+        print("[interactive sync error]", type(exc).__name__, exc)
+        return jsonify({"error": "Could not synchronize the interactive session."}), 500
+    finally:
+        _ANALYSIS_SLOTS.release()
+
+
+@api_blueprint.route('/save-segmentation/<case_id>', methods=['POST'])
+def save_p1_segmentation_copy(case_id):
+    """Save an append-only stomach-only copy outside the source dataset."""
+    from services.p1_corrections import (
+        CorrectionValidationError, P1_CORRECTIONS_ROOT, P1_TARGET_LABEL,
+        decode_gzip_bytes, merge_stomach_only, save_correction_copy,
+        validate_label_geometry,
+    )
+    try:
+        safe_id = _safe_case_id(case_id)
+        if request.content_length is None or request.content_length > 512 * 1024 * 1024:
+            return jsonify({"error": "Labelmap payload is missing or too large."}), 413
+        res = request.args.get("res", "low")
+        if res not in {"low", "full"}:
+            return jsonify({"error": "Resolution must be 'low' or 'full'."}), 400
+        dims = []
+        for name in ("nx", "ny", "nz"):
+            value = request.args.get(name, type=int)
+            if value is None or value <= 0:
+                return jsonify({"error": "Labelmap dimensions are invalid."}), 400
+            dims.append(value)
+        try:
+            geometry = json.loads(request.headers.get("X-Labelmap-Geometry", ""))
+        except (TypeError, ValueError):
+            return jsonify({"error": "Labelmap geometry metadata is invalid."}), 400
+        ct_path = _case_ct_path(safe_id, low=(res == "low"))
+        label_path = _case_mask_path(safe_id, low=(res == "low"))
+        if not (os.path.isfile(ct_path) and os.path.isfile(label_path)):
+            return jsonify({"error": "Source CT or labelmap is unavailable."}), 404
+        ct_img = nib.load(ct_path)
+        reference_img = nib.load(label_path)
+        if (len(ct_img.shape) != 3 or len(reference_img.shape) != 3
+                or tuple(ct_img.shape) != tuple(reference_img.shape)
+                or not np.allclose(ct_img.affine, reference_img.affine, atol=1e-4, rtol=0)):
+            return jsonify({"error": "Source CT and labelmap geometry do not match."}), 409
+        validate_label_geometry(reference_img, dims, geometry)
+        expected = int(np.prod(dims))
+        raw = decode_gzip_bytes(request.get_data(cache=False), expected)
+        submitted = np.frombuffer(raw, dtype=np.uint8).reshape(tuple(dims), order="F")
+        original = np.asarray(reference_img.dataobj)
+        merged = merge_stomach_only(original, submitted, P1_TARGET_LABEL)
+        output = save_correction_copy(str(safe_id), merged, reference_img,
+            P1_CORRECTIONS_ROOT, protected_roots=(Constants.PANTS_PATH, r"D:\PanTS_view"))
+        return jsonify({"labelled_voxels": int(np.count_nonzero(merged)),
+                        "revision": output.stem, "saved": True}), 200
+    except CorrectionValidationError as exc:
+        return jsonify({"error": str(exc)}), 409
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except Exception as exc:
+        print("[save P1 correction error]", type(exc).__name__, exc)
+        return jsonify({"error": "Correction copy could not be saved."}), 500
 
 
 @api_blueprint.route('/vessel-cpr/<case_id>', methods=['POST'])

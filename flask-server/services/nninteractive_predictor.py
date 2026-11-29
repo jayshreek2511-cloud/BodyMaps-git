@@ -94,6 +94,8 @@ def _reset_session() -> None:
     Called when SessionExpiredError is caught (Colab restart / 10 min idle).
     """
     global _session, _cached_case_key, _cached_ct_shape, _target_buffer
+    if "_active_prompt_state" in globals():
+        globals()["_active_prompt_state"] = None
     try:
         if _session is not None:
             _session.close()
@@ -132,7 +134,7 @@ def _corners_to_axis_pairs(lo, hi) -> list[list[int]]:
     return pairs
 
 
-def predict(
+def _predict_legacy(
     ct: np.ndarray,
     case_key: str,
     point_ijk=None,
@@ -170,3 +172,155 @@ def predict(
         print("[nninteractive_predictor] SessionExpiredError — resetting session and retrying once.")
         _reset_session()
         return _run_prompt()  # raises on second failure, caught in advanced_analysis.py
+
+
+# Browser-token session compatibility. The legacy function above remains the
+# exact reset-per-request path for existing clients.
+class PromptSessionLost(RuntimeError):
+    """The browser expected an accumulated model session that is no longer active."""
+
+
+_active_prompt_state = None
+_session_lock = __import__("threading").RLock()
+
+
+def _session_expired(exc):
+    try:
+        from nnInteractive.inference.remote.remote_session import SessionExpiredError
+        return isinstance(exc, SessionExpiredError)
+    except Exception:
+        return False
+
+
+def _token_matches(token, case_key, segment_label):
+    state = _active_prompt_state
+    return bool(state and state["token"] == token and state["case_key"] == case_key
+                and state["segment_label"] == segment_label)
+
+
+def session_is_active(token):
+    with _session_lock:
+        return bool(_active_prompt_state and _active_prompt_state["token"] == token)
+
+
+def _start_prompt_session(ct, case_key, token, segment_label, baseline=None):
+    global _active_prompt_state, _target_buffer, _cached_case_key, _cached_ct_shape
+    if _active_prompt_state is not None:
+        _reset_session()
+    session = _get_session()
+    session.set_image(ct[None])
+    session.reset_interactions()
+    _target_buffer = np.zeros(ct.shape, dtype=np.uint8)
+    session.set_target_buffer(_target_buffer)
+    _cached_case_key, _cached_ct_shape = case_key, ct.shape
+    if baseline is not None:
+        session.add_initial_seg_interaction(np.asarray(baseline, dtype=np.uint8), run_prediction=False)
+    _active_prompt_state = {"token": token, "case_key": case_key,
+                            "segment_label": segment_label, "shape": tuple(ct.shape)}
+    return session
+
+
+def _add_interaction(session, point_ijk=None, box_ijk=None, scribble_image=None,
+                     lasso_image=None, interaction_bbox=None, is_positive=True,
+                     run_prediction=True):
+    if point_ijk is not None:
+        session.add_point_interaction(list(point_ijk), include_interaction=bool(is_positive), run_prediction=run_prediction)
+    elif box_ijk is not None:
+        lo, hi = box_ijk
+        session.add_bbox_interaction(_corners_to_axis_pairs(lo, hi), include_interaction=bool(is_positive), run_prediction=run_prediction)
+    elif scribble_image is not None:
+        session.add_scribble_interaction(np.asarray(scribble_image, dtype=np.uint8),
+            include_interaction=bool(is_positive), run_prediction=run_prediction,
+            interaction_bbox=interaction_bbox)
+    elif lasso_image is not None:
+        session.add_lasso_interaction(np.asarray(lasso_image, dtype=np.uint8),
+            include_interaction=bool(is_positive), run_prediction=run_prediction,
+            interaction_bbox=interaction_bbox)
+    else:
+        raise ValueError("predict() needs a point, box, scribble, or lasso prompt")
+
+
+def predict(ct, case_key, point_ijk=None, box_ijk=None, scribble_image=None,
+            lasso_image=None, interaction_bbox=None, is_positive=True,
+            session_token=None, segment_label=None, expect_session=False,
+            inject_baseline=False, initial_seg=None, action="interact"):
+    """Run an existing nnInteractive prompt; browser tokens retain state.
+
+    Calls without a token retain the original reset-per-request behavior.
+    Baseline injection uses nnInteractiveRemoteInferenceSession's supported API.
+    """
+    global _active_prompt_state
+    if not session_token:
+        with _session_lock:
+            if _active_prompt_state is not None:
+                _reset_session()
+            return _predict_legacy(ct, case_key, point_ijk, box_ijk, scribble_image,
+                                   lasso_image, interaction_bbox)
+    persistent = action != "refine"
+    with _session_lock:
+        matching = _token_matches(session_token, case_key, segment_label)
+        if expect_session and not matching:
+            raise PromptSessionLost("The interactive prompt session expired or was replaced.")
+        try:
+            if matching and persistent:
+                session = _get_session()
+                if _active_prompt_state["shape"] != tuple(ct.shape):
+                    _reset_session()
+                    raise PromptSessionLost("The prompt session volume changed.")
+            else:
+                actual_token = session_token if persistent else "refine:" + session_token
+                session = _start_prompt_session(ct, case_key, actual_token,
+                    segment_label, initial_seg if inject_baseline else None)
+            if matching and persistent and inject_baseline:
+                session.reset_interactions()
+                session.add_initial_seg_interaction(np.asarray(initial_seg, dtype=np.uint8), run_prediction=False)
+            _add_interaction(session, point_ijk, box_ijk, scribble_image,
+                lasso_image, interaction_bbox, is_positive=is_positive)
+            result = _target_buffer.copy()
+            if not persistent:
+                _reset_session()
+            else:
+                _active_prompt_state["updated"] = __import__("time").monotonic()
+            return result
+        except PromptSessionLost:
+            raise
+        except Exception as exc:
+            _reset_session()
+            if _session_expired(exc):
+                raise PromptSessionLost("The interactive prompt session expired.") from exc
+            raise
+
+
+def sync_prompt_session(ct, case_key, session_token, segment_label, baseline, interactions):
+    """Rebuild a model session after viewer undo/redo prompt-ledger changes."""
+    if not session_token:
+        raise ValueError("session_token is required")
+    with _session_lock:
+        try:
+            session = _start_prompt_session(ct, case_key, session_token, segment_label, baseline)
+            for item in interactions:
+                _add_interaction(session, point_ijk=item.get("point_ijk"),
+                    box_ijk=item.get("box_ijk"), scribble_image=item.get("scribble_image"),
+                    lasso_image=item.get("lasso_image"), interaction_bbox=item.get("interaction_bbox"),
+                    is_positive=item.get("is_positive", True), run_prediction=False)
+            if interactions:
+                session._predict(force_full_refine=True)
+            return _target_buffer.copy()
+        except Exception as exc:
+            _reset_session()
+            if _session_expired(exc):
+                raise PromptSessionLost("The interactive prompt session expired during sync.") from exc
+            raise
+
+
+def release_prompt_session(session_token, case_key=None, segment_label=None):
+    with _session_lock:
+        state = _active_prompt_state
+        if not state or state["token"] != session_token:
+            return False
+        if case_key is not None and state["case_key"] != case_key:
+            return False
+        if segment_label is not None and state["segment_label"] != segment_label:
+            return False
+        _reset_session()
+        return True

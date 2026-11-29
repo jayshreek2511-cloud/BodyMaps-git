@@ -281,6 +281,138 @@ def segment_from_prompt(
 
     return mask, "nninteractive"
 
+def _browser_interaction(ct, affine, record):
+    """Validate and normalize one newer-UI prompt into nnInteractive arguments."""
+    import base64
+    shape = tuple(int(v) for v in ct.shape)
+    if len(shape) != 3 or any(v <= 0 for v in shape):
+        raise ValueError("CT must be a non-empty 3D volume")
+    interaction = {"is_positive": record.get("is_positive", True) is not False}
+    if "box_lps" in record:
+        corners = record["box_lps"]
+        if not isinstance(corners, (list, tuple)) or len(corners) != 2:
+            raise ValueError("box_lps must contain two corners")
+        a, b = (lps_to_ijk(affine, corner) for corner in corners)
+        lo = tuple(max(0, min(a[d], b[d])) for d in range(3))
+        hi = tuple(min(shape[d], max(a[d], b[d]) + 1) for d in range(3))
+        if any(hi[d] <= lo[d] for d in range(3)):
+            raise ValueError("box prompt is outside the CT volume")
+        interaction["box_ijk"] = (lo, hi)
+        return interaction
+    if "point_lps" in record:
+        point = record["point_lps"]
+        if not isinstance(point, (list, tuple)) or len(point) != 3 or not np.isfinite(point).all():
+            raise ValueError("point_lps must contain three finite coordinates")
+        point_ijk = lps_to_ijk(affine, point)
+        if any(i < 0 or i >= shape[d] for d, i in enumerate(point_ijk)):
+            raise ValueError("point prompt lies outside the CT volume")
+        interaction["point_ijk"] = point_ijk
+        return interaction
+    if "point_ijk" in record:
+        point = record["point_ijk"]
+        if not isinstance(point, (list, tuple)) or len(point) != 3:
+            raise ValueError("point_ijk must contain three indices")
+        point = tuple(int(v) for v in point)
+        if any(i < 0 or i >= shape[d] for d, i in enumerate(point)):
+            raise ValueError("point prompt lies outside the CT volume")
+        interaction["point_ijk"] = point
+        return interaction
+
+    kind = record.get("type")
+    if kind not in ("lasso", "scribble"):
+        if record.get("lasso_mask") is not None:
+            kind = "lasso"
+        elif record.get("scribble_mask") is not None:
+            kind = "scribble"
+        else:
+            raise ValueError("prompt needs a point, box, lasso or scribble")
+    field = "lasso_mask" if kind == "lasso" else "scribble_mask"
+    bbox = record.get("lasso_bbox" if kind == "lasso" else "scribble_bbox") or record.get("interaction_bbox")
+    encoded = record.get(field)
+    if not isinstance(encoded, str) or len(encoded) > 90_000_000:
+        raise ValueError("cropped prompt mask is missing or too large")
+    if not isinstance(bbox, (list, tuple)) or len(bbox) != 3:
+        raise ValueError("cropped prompt mask requires a three-axis bounding box")
+    normalized = []
+    for axis, pair in enumerate(bbox):
+        if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+            raise ValueError("prompt bounding box is invalid")
+        start, end = pair
+        if type(start) is not int or type(end) is not int or start < 0 or end <= start or end > shape[axis]:
+            raise ValueError("prompt bounding box is outside the CT volume")
+        normalized.append((start, end))
+    crop_shape = tuple(end - start for start, end in normalized)
+    if sum(size == 1 for size in crop_shape) != 1:
+        raise ValueError("lasso and scribble masks must lie on one 2D slice")
+    expected = int(np.prod(crop_shape))
+    if expected > 64 * 1024 * 1024:
+        raise ValueError("cropped prompt mask is too large")
+    try:
+        raw = base64.b64decode(encoded, validate=True)
+    except Exception as exc:
+        raise ValueError("cropped prompt mask is not valid base64") from exc
+    if len(raw) != expected:
+        raise ValueError("cropped prompt mask size does not match its bounding box")
+    mask = np.frombuffer(raw, dtype=np.uint8).reshape(crop_shape, order="F").copy()
+    if np.any(mask > 1):
+        raise ValueError("cropped prompt mask must be binary")
+    interaction["interaction_bbox"] = [[a, b] for a, b in normalized]
+    interaction["lasso_image" if kind == "lasso" else "scribble_image"] = mask
+    return interaction
+
+
+def segment_from_browser_prompt(ct, affine, prompt, case_key=None):
+    """New UI contract; uses the same remote nnInteractive predictor as legacy calls."""
+    from services.nninteractive_predictor import predict, PromptSessionLost
+    normalized = _browser_interaction(ct, affine, prompt)
+    try:
+        result = predict(
+            ct, case_key or "unkeyed", **normalized,
+            session_token=prompt.get("session_token"),
+            segment_label=prompt.get("segment_label"),
+            expect_session=bool(prompt.get("expect_session")),
+            inject_baseline=bool(prompt.get("inject_baseline")),
+            initial_seg=prompt.get("initial_seg"),
+            action=prompt.get("action", "interact"),
+        )
+    except PromptSessionLost as exc:
+        raise SegmentError("session_expired", str(exc)) from exc
+    except ValueError:
+        raise
+    except Exception as exc:
+        try:
+            import httpx
+            if isinstance(exc, httpx.HTTPStatusError):
+                status = exc.response.status_code if exc.response is not None else 0
+                if status in (401, 403):
+                    raise SegmentError("auth_failed", f"HTTP {status} from nnInteractive server") from exc
+                raise SegmentError("server_unreachable", f"HTTP {status} from nnInteractive server") from exc
+            if isinstance(exc, (httpx.ConnectError, httpx.TimeoutException, httpx.RemoteProtocolError)):
+                raise SegmentError("server_unreachable", type(exc).__name__) from exc
+        except ImportError:
+            pass
+        raise SegmentError("server_unreachable", type(exc).__name__) from exc
+    if not np.any(result):
+        raise SegmentError("empty_mask", "nnInteractive returned an empty mask")
+    return result, "nninteractive"
+
+
+def sync_browser_prompt_session(ct, affine, case_key, session_token, segment_label,
+                                baseline, active_prompts):
+    """Replay the frontend's active prompt ledger without a prediction per item."""
+    from services.nninteractive_predictor import sync_prompt_session, PromptSessionLost
+    if not isinstance(active_prompts, list) or len(active_prompts) > 1000:
+        raise ValueError("active_prompts must be a list of at most 1000 items")
+    if any(not isinstance(prompt, dict) for prompt in active_prompts):
+        raise ValueError("each active prompt must be an object")
+    normalized = [_browser_interaction(ct, affine, prompt) for prompt in active_prompts]
+    try:
+        return sync_prompt_session(ct, case_key, session_token, segment_label,
+                                   baseline, normalized)
+    except PromptSessionLost as exc:
+        raise SegmentError("session_expired", str(exc)) from exc
+
+
 # --------------------------------------------------------------------------- #
 # 2. Vessel curved-planar analysis
 # --------------------------------------------------------------------------- #

@@ -1,6 +1,5 @@
 import nibabel as nib
 import numpy as np
-from constants import Constants
 from werkzeug.datastructures import MultiDict
 import scipy.ndimage as ndimage
 import os
@@ -339,10 +338,10 @@ class NiftiProcessor:
                 combined_labels_img_data[combined_labels_img_data == original_label] = new_label
 
             for original_label, new_label in original_to_new.items():
-                organ_name = Constants.PREDEFINED_LABELS.get(
-                    original_label,
-                    f"label_{original_label}"
-                )
+                # A single uploaded combined volume may use an arbitrary or
+                # model-specific label space. Without explicit source metadata,
+                # preserve the numeric identity instead of guessing PanTS names.
+                organ_name = f"label_{original_label}"
 
                 organ_intensities[str(organ_name)] = int(new_label)
 

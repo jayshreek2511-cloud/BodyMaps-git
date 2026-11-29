@@ -36,6 +36,7 @@ import hashlib
 import json
 import os
 import shutil
+from label_ids import PUBLISHED_PANTS_LABELS
 import threading
 import time
 import traceback
@@ -48,13 +49,8 @@ from typing import Optional
 # Viewer label id -> organ name, for splitting combined_labels into per-organ
 # sublabels. Mirrors _VIEWER_LABELS in auto_segmentor.py / the frontend scheme.
 _LABEL_NAMES = {
-    1: "adrenal_gland_left", 2: "adrenal_gland_right", 3: "aorta", 4: "bladder",
-    5: "celiac_artery", 6: "colon", 7: "common_bile_duct", 8: "duodenum",
-    9: "femur_left", 10: "femur_right", 11: "gall_bladder", 12: "kidney_left",
-    13: "kidney_right", 14: "liver", 15: "lung_left", 16: "lung_right",
-    17: "pancreas", 18: "pancreas_body", 19: "pancreas_head", 20: "pancreas_tail",
-    21: "pancreatic_duct", 22: "pancreatic_lesion", 23: "postcava", 24: "prostate",
-    25: "spleen", 26: "stomach", 27: "superior_mesenteric_artery", 28: "veins",
+    **PUBLISHED_PANTS_LABELS,
+    # Existing application extensions; these are not published PanTS IDs.
     29: "intestine", 30: "renal_vein_left", 31: "renal_vein_right", 32: "cbd_stent",
     33: "liver_lesion", 34: "kidney_lesion", 35: "colon_lesion",
 }
