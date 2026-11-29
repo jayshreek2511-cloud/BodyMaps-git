@@ -177,6 +177,9 @@ from services import plan_store, role_store
 
 
 def _metadata_xlsx_path():
+    # An explicit workbook path supports local storage layouts without copying data.
+    if Constants.PANTS_METADATA_PATH and os.path.isfile(Constants.PANTS_METADATA_PATH):
+        return Constants.PANTS_METADATA_PATH
     # metadata.xlsx ships either at the root of PANTS_PATH or under data/
     # depending on the checkout/deployment; use whichever exists.
     for candidate in (
@@ -1072,8 +1075,8 @@ def get_main_nifti(clabel_id):
             pants_id = get_panTS_id(safe_id)
         except ValueError:
             return jsonify({"error": "Invalid case id"}), 400
-        case_dir = f"{Constants.PANTS_PATH}/image_only/{pants_id}"
-        main_nifti_path = f"{case_dir}/{Constants.MAIN_NIFTI_FILENAME}"
+        paths = get_case_nifti_paths(pants_id)
+        main_nifti_path = paths["image"]
         # ?res=low → serve the precomputed low-res copy when present (much smaller/faster
         # for big full-body scans). It lives under LOWRES_ROOT (a writable disk), NOT the
         # read-only dataset mount. Falls back to full res if it hasn't been generated.
@@ -1181,12 +1184,11 @@ def _report_measurement_inputs(case_id):
     pants_id = get_panTS_id(case_id)
     subfolder = "ImageTr" if int(case_id) < 9000 else "ImageTe"
     label_subfolder = "LabelTr" if int(case_id) < 9000 else "LabelTe"
-    image_only_path = f"{Constants.PANTS_PATH}/image_only/{pants_id}/{Constants.MAIN_NIFTI_FILENAME}"
-    data_ct_path = f"{Constants.PANTS_PATH}/data/{subfolder}/{pants_id}/{Constants.MAIN_NIFTI_FILENAME}"
-    ct_path = image_only_path if os.path.exists(image_only_path) else data_ct_path
+    ct_path = resolve_pants_ct_path(pants_id)
+    label_path = resolve_pants_label_path(pants_id)
     named_masks = {}
     for directory in (
-        Path(f"{Constants.PANTS_PATH}/mask_only/{pants_id}/segmentations"),
+        Path(label_path).parent / "segmentations",
         Path(f"{Constants.PANTS_PATH}/data/{label_subfolder}/{pants_id}/segmentations"),
     ):
         for path in sorted(directory.glob("*.nii.gz")):
@@ -1453,8 +1455,9 @@ def _draw_report_pdf(report_data, temp_pdf_path, output_pdf_path):
         # Canonicalize at the filesystem boundary. Source-only/non-PanTS IDs
         # remain valid report metadata, but must never become image paths.
         pants_id = get_panTS_id(int(case_id))
-        ct_path = f"{Constants.PANTS_PATH}/image_only/{pants_id}/{Constants.MAIN_NIFTI_FILENAME}"
-        seg_dir = f"{Constants.PANTS_PATH}/mask_only/{pants_id}/segmentations"
+        paths = get_case_nifti_paths(pants_id)
+        ct_path = paths["image"]
+        seg_dir = os.path.join(os.path.dirname(paths["mask"]), "segmentations")
 
     if ct_path is not None and os.path.exists(ct_path):
         lesion_files = {
@@ -4867,6 +4870,8 @@ def _pants_viewer_mask_path(case_id, low=False, prefer_hf=False, allow_mount=Tru
             if low:
                 candidates.append(os.path.join(case_dir, "combined_labels_lowres.nii.gz"))
             candidates.append(os.path.join(case_dir, Constants.COMBINED_LABELS_NIFTI_FILENAME))
+        if allow_mount:
+            candidates.append(resolve_pants_label_path(pants_id))
         for candidate in candidates:
             if os.path.isfile(candidate):
                 return str(_source_viewer_labelmap_path(candidate, _pants_viewer_cache_root(), Constants.PANTS_LABEL_SCHEMA))
@@ -4887,10 +4892,9 @@ def _ai_local_image_path(case_id):
     if not pants_id:
         return None
 
-    if Constants.PANTS_PATH:
-        local = os.path.join(Constants.PANTS_PATH, "image_only", pants_id, "ct.nii.gz")
-        if os.path.exists(local):
-            return local
+    local = resolve_pants_ct_path(pants_id)
+    if os.path.isfile(local):
+        return local
 
     return _ai_download_case_file(pants_id, "image_only", "ct.nii.gz")
 
@@ -5008,8 +5012,8 @@ def _ai_metrics_stamp(identifier):
             candidates = []
             if pants_id:
                 candidates.append(_pants_shared_edit_path(identifier))  # a shared correction changes the numbers
-            if pants_id and Constants.PANTS_PATH:
-                candidates.append(os.path.join(Constants.PANTS_PATH, "mask_only", pants_id, "combined_labels.nii.gz"))
+            if pants_id:
+                candidates.append(resolve_pants_label_path(pants_id))
             if pants_id:
                 candidates.append(os.path.join(LOWRES_ROOT, "mask_only", pants_id, "combined_labels_lowres.nii.gz"))
             path = next((item for item in candidates if os.path.exists(item)), None)
@@ -5052,9 +5056,8 @@ def _mask_data_stamp(case_id):
     if not pants_id:
         return None
     masks, cts = [_pants_shared_edit_path(case_id)], []  # a shared correction replaces the original
-    if Constants.PANTS_PATH:
-        masks.append(os.path.join(Constants.PANTS_PATH, "mask_only", pants_id, "combined_labels.nii.gz"))
-        cts.append(os.path.join(Constants.PANTS_PATH, "image_only", pants_id, "ct.nii.gz"))
+    masks.append(resolve_pants_label_path(pants_id))
+    cts.append(resolve_pants_ct_path(pants_id))
     masks.append(os.path.join(LOWRES_ROOT, "mask_only", pants_id, "combined_labels_lowres.nii.gz"))
     masks.append(os.path.join(_AI_HF_CACHE_ROOT, pants_id, "combined_labels.nii.gz"))
     cts.append(os.path.join(_AI_HF_CACHE_ROOT, pants_id, "ct.nii.gz"))
@@ -8766,8 +8769,7 @@ def _case_ct_path(case_id, low=False):
         if os.path.exists(fallback):
             return fallback
     pants_id = get_panTS_id(_safe_case_id(case_id))
-    case_dir = f"{Constants.PANTS_PATH}/image_only/{pants_id}"
-    path = f"{case_dir}/{Constants.MAIN_NIFTI_FILENAME}"
+    path = resolve_pants_ct_path(pants_id)
     if low:
         cached_low = os.path.join(LOWRES_ROOT, "image_only", pants_id, Constants.MAIN_NIFTI_FILENAME.replace('.nii.gz', '_lowres.nii.gz'))
         if os.path.exists(cached_low):

@@ -22,12 +22,12 @@ def current_user() -> dict | None:
     """The logged-in user's public dict, or None. Cached per request on flask.g."""
     if "current_user" in g:
         return g.current_user
-    user = auth_store.resolve_session(request.cookies.get(COOKIE_NAME))
-    if user is None:
-        from services.local_dev_auth import local_development_user
-        user = local_development_user()
-        if user is not None:
-            g.local_development_login = True
+    from services.local_dev_auth import local_development_user
+    user = local_development_user()
+    if user is not None:
+        g.local_development_login = True
+    else:
+        user = auth_store.resolve_session(request.cookies.get(COOKIE_NAME))
     g.current_user = user
     return user
 

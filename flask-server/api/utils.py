@@ -65,6 +65,102 @@ def get_panTS_id(index):
     cur_case_id = "PanTS_" + cur_case_id
     return cur_case_id
 
+def pants_ct_roots(root=None):
+    base = root or Constants.PANTS_PATH
+    roots = ([os.path.join(base, 'image_only')] if base else []) + list(Constants.PANTS_CT_ROOTS)
+    unique = []
+    seen = set()
+    for path in roots:
+        key = os.path.normcase(os.path.abspath(path))
+        if key not in seen:
+            seen.add(key)
+            unique.append(path)
+    return unique
+
+def pants_label_roots(root=None):
+    base = root or Constants.PANTS_PATH
+    roots = ([os.path.join(base, 'mask_only')] if base else [])
+    if Constants.PANTS_LABEL_ROOT:
+        roots.append(Constants.PANTS_LABEL_ROOT)
+    if base:
+        roots.append(os.path.join(base, 'labels'))
+    unique = []
+    seen = set()
+    for path in roots:
+        key = os.path.normcase(os.path.abspath(path))
+        if key not in seen:
+            seen.add(key)
+            unique.append(path)
+    return unique
+
+def _pants_ct_manifest_map():
+    manifest = Constants.PANTS_CT_MANIFEST
+    if not manifest or not os.path.isfile(manifest):
+        return {}
+    import csv
+    result = {}
+    try:
+        with open(manifest, 'r', encoding='utf-8-sig', newline='') as handle:
+            for row in csv.DictReader(handle):
+                case_value = (row.get('case_id') or '').strip()
+                blind_id = (row.get('blind_id') or '').strip()
+                if not case_value or not re.fullmatch(r'B\d{3}', blind_id):
+                    continue
+                try:
+                    case_id = get_panTS_id(case_value)
+                except ValueError:
+                    continue
+                ct_path = os.path.join(os.path.dirname(manifest), 'ct', blind_id + '.nii.gz')
+                if os.path.isfile(ct_path):
+                    result[case_id] = ct_path
+    except OSError:
+        return {}
+    return result
+
+def resolve_pants_ct_path(case_id, root=None):
+    folder = get_panTS_id(case_id)
+    roots = pants_ct_roots(root)
+    for ct_root in roots:
+        candidate = os.path.join(ct_root, folder, 'ct.nii.gz')
+        if os.path.isfile(candidate):
+            return candidate
+    mapped = _pants_ct_manifest_map().get(folder)
+    if mapped:
+        return mapped
+    if roots:
+        return os.path.join(roots[0], folder, 'ct.nii.gz')
+    return os.path.join(Constants.PANTS_PATH or '', 'image_only', folder, 'ct.nii.gz')
+
+def resolve_pants_label_path(case_id, root=None):
+    folder = get_panTS_id(case_id)
+    roots = pants_label_roots(root)
+    for label_root in roots:
+        candidate = os.path.join(label_root, folder, Constants.COMBINED_LABELS_NIFTI_FILENAME)
+        if os.path.isfile(candidate):
+            return candidate
+    if roots:
+        return os.path.join(roots[0], folder, Constants.COMBINED_LABELS_NIFTI_FILENAME)
+    return os.path.join(Constants.PANTS_PATH or '', 'mask_only', folder, Constants.COMBINED_LABELS_NIFTI_FILENAME)
+
+def local_pants_case_ids(root=None):
+    cases = set()
+    for ct_root in pants_ct_roots(root):
+        try:
+            names = os.listdir(ct_root)
+        except OSError:
+            continue
+        for name in names:
+            match = re.fullmatch(r'PanTS_(\d{8})', name, flags=re.IGNORECASE)
+            if not match:
+                continue
+            case_id = f'PanTS_{int(match.group(1)):08d}'
+            if os.path.isfile(os.path.join(ct_root, name, 'ct.nii.gz')) and os.path.isfile(resolve_pants_label_path(case_id, root)):
+                cases.add(case_id)
+    for case_id, ct_path in _pants_ct_manifest_map().items():
+        if os.path.isfile(ct_path) and os.path.isfile(resolve_pants_label_path(case_id, root)):
+            cases.add(case_id)
+    return sorted(cases, key=lambda value: int(value.split('_', 1)[1]))
+
 def get_cancerverse_id(index):
     """CV_%08d id from a numeric index (accepts an optional 'CV_' prefix)."""
     index_str = re.sub(r"^CV_?", "", str(index).strip(), flags=re.IGNORECASE)
@@ -138,13 +234,14 @@ def get_case_nifti_paths(case_id):
         }
     folder = get_panTS_id(case_id)
     pants_lowres = os.environ.get("PANTS_LOWRES_PATH", "/home/visitor/pants_lowres")
+    mask = resolve_pants_label_path(folder)
     return {
         "dataset": dataset,
         "folder_id": folder,
-        "image": f"{Constants.PANTS_PATH}/image_only/{folder}/{Constants.MAIN_NIFTI_FILENAME}",
+        "image": resolve_pants_ct_path(folder),
         "lowres_image": f"{pants_lowres}/image_only/{folder}/ct_lowres.nii.gz",
-        "mask": f"{Constants.PANTS_PATH}/mask_only/{folder}/{Constants.COMBINED_LABELS_NIFTI_FILENAME}",
-        "masks_available": True,
+        "mask": mask,
+        "masks_available": os.path.isfile(mask),
     }
 
 def clean_nan(obj):
@@ -172,8 +269,8 @@ def get_mask_data_internal(id, fallback=False):
     try:
         numeric_id = int(id)
         pants_id = get_panTS_id(numeric_id)
-        main_nifti_path = os.path.join(Constants.PANTS_PATH, "image_only", pants_id, Constants.MAIN_NIFTI_FILENAME)
-        combined_labels_path = os.path.join(Constants.PANTS_PATH, "mask_only", pants_id, Constants.COMBINED_LABELS_NIFTI_FILENAME)
+        main_nifti_path = resolve_pants_ct_path(pants_id)
+        combined_labels_path = resolve_pants_label_path(pants_id)
         print(f"[INFO] Processing NIFTI for id {id}")
 
         # The mask is read in viewer ids, so the organ table is fixed: the organs a
@@ -636,6 +733,8 @@ def _metadata_file_path() -> str:
     root = Constants.PANTS_PATH
     if not root:
         return ""
+    if Constants.PANTS_METADATA_PATH and os.path.isfile(Constants.PANTS_METADATA_PATH):
+        return Constants.PANTS_METADATA_PATH
     candidates = (
         os.path.join(root, "metadata.xlsx"),
         os.path.join(root, "data", "metadata.xlsx"),
@@ -648,6 +747,13 @@ def _metadata_file_path() -> str:
 
 
 META_FILE = _metadata_file_path()
+
+
+def _local_pants_case_catalog(root: str | None) -> pd.DataFrame:
+    """Build a minimal catalog from complete local CT/label pairs."""
+    return pd.DataFrame({"case_id": local_pants_case_ids(root)})
+
+
 # ---------------------------
 # Helpers
 # ---------------------------
@@ -1031,24 +1137,34 @@ def ensure_sort_cols(df: pd.DataFrame) -> pd.DataFrame:
     df["__complete"] = complete
     return df
 
-# load meta — OPTIONAL in local dev. metadata.xlsx powers the case library and
-# search; without it those simply return nothing. The viewer (loads a case by
-# id) and the AI assistant (organ volumes come straight from the NIfTI masks /
-# HuggingFace) both still work, so a missing file must NOT crash the backend.
+# Load the workbook when available. For a local subset without metadata.xlsx,
+# discover complete CT/label pairs from image_only/ and mask_only/ instead.
+# This fallback supplies IDs only; it does not infer demographics or tumor data.
 if os.path.exists(META_FILE):
     try:
         DF_RAW = pd.read_excel(META_FILE)
     except Exception as _meta_err:
-        print(f"[WARN] Could not read metadata {META_FILE}: {_meta_err} — case library will be empty.")
-        DF_RAW = pd.DataFrame()
+        DF_RAW = _local_pants_case_catalog(Constants.PANTS_PATH)
+        if len(DF_RAW):
+            print(f"[WARN] Could not read metadata {META_FILE}: {_meta_err} — using {len(DF_RAW)} complete local PanTS cases without workbook metadata.")
+        else:
+            print(f"[WARN] Could not read metadata {META_FILE}: {_meta_err} — no complete local PanTS cases found.")
 else:
-    print(f"[WARN] metadata not found: {META_FILE} — case library/search will be empty. "
-          "Set PANTS_PATH in flask-server/.env to your dataset to enable it.")
-    DF_RAW = pd.DataFrame()
+    DF_RAW = _local_pants_case_catalog(Constants.PANTS_PATH)
+    if len(DF_RAW):
+        print(f"[INFO] metadata not found: {META_FILE} — using {len(DF_RAW)} complete local PanTS cases; optional workbook card metadata is unavailable.")
+    else:
+        print(f"[WARN] metadata not found: {META_FILE} — no complete local PanTS cases found. "
+              "Set PANTS_PATH in flask-server/.env to your dataset to enable it.")
 
 _CASE_QUALITY = load_case_quality_manifest(Constants.CASE_QUALITY_MANIFEST)
 try:
     DF = merge_case_quality(_norm_cols(DF_RAW), _CASE_QUALITY)
+    if Constants.PANTS_LOCAL_COMPLETE_ONLY:
+        available = set(local_pants_case_ids(Constants.PANTS_PATH))
+        before = len(DF)
+        DF = DF[DF["__case_str"].map(lambda value: get_panTS_id(value) if str(value).strip() else "").isin(available)].copy()
+        print(f"[INFO] Local PanTS catalog: {len(DF)} complete cases from {before} metadata rows.")
 except Exception as _norm_err:
     print(f"[WARN] metadata normalization failed: {_norm_err} — using empty catalog.")
     DF = pd.DataFrame()

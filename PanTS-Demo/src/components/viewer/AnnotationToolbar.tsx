@@ -69,6 +69,9 @@ export interface ScissorsOptions {
 }
 
 interface AnnotationToolbarProps {
+	modelComparison?: React.ReactNode;
+	onOpenModelComparison?: () => void;
+	onCloseModelComparison?: () => void;
 	open: boolean;
 	disabled?: boolean;
 	hasSegments: boolean;
@@ -453,7 +456,7 @@ function ToolRow({
 }
 
 export default function AnnotationToolbar({
-	open, disabled, hasActiveTarget, activeTool, onToolChange,
+	open, disabled, hasActiveTarget, activeTool, onToolChange, modelComparison, onOpenModelComparison, onCloseModelComparison,
 	diameterMm, onDiameterChange, onDiameterPreviewChange, scissorsOptions, onScissorsOptionsChange,
 	aiNegative, onAiNegativeChange, onRefineWithModel,
 	renderFlyout, scissorsPointCount, onScissorsCancel,
@@ -474,6 +477,23 @@ export default function AnnotationToolbar({
 	const aiFlyout = useFlyout(false, { scope: "top" });
 	const [refinePanelOpen, setRefinePanelOpen] = useState(false);
 	const editFlyout = useFlyout(false, { scope: "top" });
+	const comparisonFlyout = useFlyout(false, { scope: "comparison-persistent", closeOnOutsideClick: false });
+	const { setOpen: setComparisonOpen } = comparisonFlyout;
+	const hasModelComparison = Boolean(modelComparison);
+	const comparisonWasOpenRef = useRef(false);
+	useEffect(() => {
+		if (!open || !hasModelComparison) setComparisonOpen(false);
+	}, [open, hasModelComparison, setComparisonOpen]);
+	useEffect(() => {
+		if (comparisonFlyout.open) {
+			comparisonWasOpenRef.current = true;
+			return;
+		}
+		if (comparisonWasOpenRef.current) {
+			comparisonWasOpenRef.current = false;
+			onCloseModelComparison?.();
+		}
+	}, [comparisonFlyout.open, onCloseModelComparison]);
 	useEffect(() => { if (!aiFlyout.open) setRefinePanelOpen(false); }, [aiFlyout.open]);
 	const aiBtnRef = useRef<HTMLButtonElement | null>(null);
 	// The Edit button also anchors settings opened from its flyout rows.
@@ -790,6 +810,27 @@ export default function AnnotationToolbar({
 			    order: structure picker, AI segment, polarity, edit, inline/pinned
 			    tools, then history + save. Driven entirely by `layout` above. */}
 			<div className="atb-primary-controls">
+				{open && modelComparison && (
+					<FlyoutPanel
+						open={comparisonFlyout.open}
+						anchorRef={comparisonFlyout.anchorRef}
+						panelRef={comparisonFlyout.panelRef}
+						placement="below"
+						minWidth={420}
+						anchorKey="model-comparison"
+					>
+						<div className="atb-comparison-flyout">
+							{modelComparison}
+							<button
+								type="button"
+								className="atb-comparison-flyout__close"
+								aria-label="Close comparison"
+								title="Close comparison"
+								onClick={() => setComparisonOpen(false)}
+							><IconX size={16} aria-hidden="true" /></button>
+						</div>
+					</FlyoutPanel>
+				)}
 				{/* 1 — Structure picker. */}
 				{open && layout.structurePicker && (
 					<StructurePicker
@@ -1239,6 +1280,17 @@ export default function AnnotationToolbar({
 									disabled={!!aiRunBusy}
 									rightSection={<IconSparkles size={16} aria-hidden="true" />}
 									onClick={() => setRefinePanelOpen(true)}
+								/>
+							)}
+							{hasModelComparison && (
+								<MenuRow
+									label="Comparison"
+									onClick={() => {
+										comparisonFlyout.anchorRef.current = aiBtnRef.current;
+										onOpenModelComparison?.();
+										aiFlyout.setOpen(false);
+										setComparisonOpen(true);
+									}}
 								/>
 							)}
 							<MenuColumn>

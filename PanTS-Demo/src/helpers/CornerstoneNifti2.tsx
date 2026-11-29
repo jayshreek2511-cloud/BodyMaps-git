@@ -18,6 +18,7 @@ import { createNiftiImageIdsAndCacheMetadata } from "./viewer/loadNiftiImageIds"
 import { parallelPair } from './viewer/parallelVolumes';
 import { encodeSegmentationSavePayload } from "./viewer/segmentationSavePayload";
 import { gzipBytes } from "./viewer/gzipBytes";
+import { createP1DemoOverlayRequestGate } from "./p1DemoOverlayRequest";
 import { savedRevision, rememberSavedRevision, structureMetadataHeader, type SavedStructures } from "./viewer/segmentationMetadata";
 import { isIndexInsideGrid } from "./viewer/promptGrid";
 import { rasterizeScribbleStroke } from "./viewer/scribbleMask";
@@ -152,6 +153,20 @@ export const DEFAULT_SEGMENTATION_CONFIG = {
 
 
 let segmentationId = "";
+import { EXTRA_REVIEW_LAYERS, type ExtraReviewLayer, type P1DemoInfo, type P1DemoMode } from "./p1DemoCandidate";
+type P1DemoLayerKind = "reference" | "candidate" | "nninteractive" | "codex" | ExtraReviewLayer;
+type P1DemoLayer = { segmentationId: string | null; volumeId: string | null; url: string | null; loading: Promise<void> | null };
+const p1DemoOverlayRequests = createP1DemoOverlayRequestGate();
+const p1DemoLayers: Record<P1DemoLayerKind, P1DemoLayer> = {
+  reference: { segmentationId: null, volumeId: null, url: null, loading: null },
+  candidate: { segmentationId: null, volumeId: null, url: null, loading: null },
+  nninteractive: { segmentationId: null, volumeId: null, url: null, loading: null },
+  codex: { segmentationId: null, volumeId: null, url: null, loading: null },
+  constrained: { segmentationId: null, volumeId: null, url: null, loading: null },
+  roi: { segmentationId: null, volumeId: null, url: null, loading: null },
+  added: { segmentationId: null, volumeId: null, url: null, loading: null },
+  removed: { segmentationId: null, volumeId: null, url: null, loading: null },
+};
 
 const viewportId1 = "CT_NIFTI_AXIAL";
 const viewportId2 = "CT_NIFTI_SAGITTAL";
@@ -349,6 +364,207 @@ function _removeContextSegmentation(context: ViewerResourceContext) {
   }
 }
 
+function _setP1DemoVisibility(targetIndex: number, mode: P1DemoMode, originalVisible: boolean, v21: boolean) {
+  const labelmapType = csToolsEnums.SegmentationRepresentations.Labelmap;
+  for (const viewportId of MPR_VIEWPORT_IDS) {
+    try {
+      if (segmentationId) {
+        // The site's combined map uses published PanTS IDs (stomach = 25), while
+        // the viewer catalog uses a different index (stomach = 26). Hide the
+        // catalog-indexed base layer during this isolated comparison.
+        segmentation.config.visibility.setSegmentIndexVisibility(viewportId, { segmentationId, type: labelmapType }, targetIndex, false);
+        segmentation.config.color.setSegmentIndexColor(viewportId, segmentationId, targetIndex, [0, 220, 255, 255]);
+      }
+      const referenceId = p1DemoLayers.reference.segmentationId;
+      if (referenceId) {
+        segmentation.config.visibility.setSegmentIndexVisibility(viewportId, { segmentationId: referenceId, type: labelmapType }, 1, originalVisible && (mode === "original" || mode === "compare"));
+      }
+      const candidateId = p1DemoLayers.candidate.segmentationId;
+      if (candidateId) {
+        const visible = originalVisible && (mode === "candidate" || mode === "compare");
+        segmentation.config.visibility.setSegmentIndexVisibility(viewportId, { segmentationId: candidateId, type: labelmapType }, 1, visible);
+        segmentation.config.visibility.setSegmentIndexVisibility(viewportId, { segmentationId: candidateId, type: labelmapType }, 2, visible);
+      }
+      const codexId = p1DemoLayers.codex.segmentationId;
+      if (codexId) {
+        segmentation.config.visibility.setSegmentIndexVisibility(viewportId, { segmentationId: codexId, type: labelmapType }, 1, originalVisible && (mode === "codex" || (mode === "compare" && !v21)));
+      }
+      for (const kind of Object.keys(EXTRA_REVIEW_LAYERS) as ExtraReviewLayer[]) {
+        const id = p1DemoLayers[kind].segmentationId;
+        if (id) segmentation.config.visibility.setSegmentIndexVisibility(viewportId, { segmentationId: id, type: labelmapType }, 1,
+          originalVisible && (mode === kind || (mode === "compare" && kind === "constrained")));
+      }
+      const refinedId = p1DemoLayers.nninteractive.segmentationId;
+      if (refinedId) {
+        segmentation.config.visibility.setSegmentIndexVisibility(viewportId, { segmentationId: refinedId, type: labelmapType }, 1, originalVisible && (mode === "nninteractive" || mode === "compare"));
+      }
+    } catch {
+      /* a viewport may be between case generations */
+    }
+  }
+  currentRenderingEngine?.renderViewports(MPR_VIEWPORT_IDS);
+  currentRenderingEngine?.render();
+}
+
+function _restoreP1DemoOriginalColor(targetIndex: number, color: Color) {
+  if (!segmentationId) return;
+  for (const viewportId of MPR_VIEWPORT_IDS) {
+    try { segmentation.config.color.setSegmentIndexColor(viewportId, segmentationId, targetIndex, color); } catch { /* viewport not ready */ }
+  }
+}
+
+function _clearP1DemoLayer(kind?: P1DemoLayerKind) {
+  const context = _activeViewerContext;
+  const kinds = kind ? [kind] : Object.keys(p1DemoLayers) as P1DemoLayerKind[];
+  for (const layerKind of kinds) {
+    const layer = p1DemoLayers[layerKind];
+    if (layer.segmentationId) {
+      for (const viewportId of MPR_VIEWPORT_IDS) {
+        try { (segmentation as any).removeSegmentationRepresentations?.(viewportId, { segmentationId: layer.segmentationId, type: csToolsEnums.SegmentationRepresentations.Labelmap }); } catch { /* already removed */ }
+      }
+      try { (segmentation as any).removeSegmentation?.(layer.segmentationId); } catch { /* already removed */ }
+    }
+    if (layer.volumeId && context) {
+      context.volumeIds.delete(layer.volumeId);
+      _releaseContextVolume(context, layer.volumeId);
+    }
+    layer.segmentationId = null;
+    layer.volumeId = null;
+    layer.url = null;
+    layer.loading = null;
+  }
+}
+
+async function _loadP1DemoLayer(kind: P1DemoLayerKind, url: string, context: ViewerResourceContext): Promise<void> {
+  const layer = p1DemoLayers[kind];
+  if (layer.url === url && layer.loading) return layer.loading;
+  if (layer.url === url && layer.segmentationId) return;
+  _clearP1DemoLayer(kind);
+  const generation = Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+  const volumeId = `bodymaps-p1-${kind}-${generation}`;
+  const segmentationIdForLayer = volumeId;
+  layer.url = url;
+  layer.volumeId = volumeId;
+  layer.segmentationId = segmentationIdForLayer;
+  context.volumeIds.add(volumeId);
+  layer.loading = (async () => {
+    const stillCurrent = () => !context.disposed && _activeViewerContext === context && layer.volumeId === volumeId && layer.url === url;
+    const imageIds = await createNiftiImageIdsAndCacheMetadata({ url });
+    if (!imageIds.length || !stillCurrent()) throw new Error(`The ${kind} mask could not be loaded.`);
+    _claimVolumeImages(context, volumeId, imageIds);
+    const volume = await volumeLoader.createAndCacheVolume(volumeId, { imageIds });
+    await volume.load();
+    if (!stillCurrent()) throw new Error("The case changed while the comparison masks were loading.");
+    segmentation.addSegmentations([{
+      segmentationId: segmentationIdForLayer,
+      representation: { type: SegmentationRepresentations.Labelmap, data: { imageIds, volumeId } },
+    }]);
+    segmentation.segmentationStyle.setStyle({ type: SegmentationRepresentations.Labelmap, segmentationId: segmentationIdForLayer }, DEFAULT_SEGMENTATION_CONFIG);
+    const lut: any = kind === "reference"
+      ? [[0, 0, 0, 0], [0, 220, 255, 255]]
+      : kind === "candidate"
+        ? [[0, 0, 0, 0], [255, 150, 45, 255], [245, 55, 165, 255]]
+        : [[0, 0, 0, 0], kind === "codex" ? [183, 100, 255, 255] : kind === "nninteractive"
+          ? [125, 220, 75, 255] : [...EXTRA_REVIEW_LAYERS[kind].rgb, 255]];
+    const engine = currentRenderingEngine;
+    if (!engine) throw new Error("The viewer was closed while the comparison masks were loading.");
+    // Attaching a NIfTI labelmap can reset Cornerstone's MPR slice indices.
+    // Snapshot immediately before attachment (after the async volume load), then
+    // restore the user's exact slices so source switching does not jump the CT.
+    const slicePositions = new Map<string, number>();
+    for (const viewportId of MPR_VIEWPORT_IDS) {
+      try {
+        const viewport = engine.getViewport(viewportId) as any;
+        if (typeof viewport?.getSliceIndex === "function") slicePositions.set(viewportId, viewport.getSliceIndex());
+      } catch { /* viewport may be between case generations */ }
+    }
+    try {
+      await Promise.all(MPR_VIEWPORT_IDS.map((viewportId) => addVolumeLabelmap(engine, viewportId, segmentationIdForLayer, lut)));
+    } finally {
+      for (const [viewportId, sliceIndex] of slicePositions) {
+        try {
+          const viewport = engine.getViewport(viewportId) as any;
+          const delta = sliceIndex - viewport.getSliceIndex();
+          if (delta !== 0) viewport.scroll(delta);
+        } catch { /* viewport may be between case generations */ }
+      }
+      currentRenderingEngine?.renderViewports(MPR_VIEWPORT_IDS);
+    }
+    // A newly attached comparison labelmap must stay hidden until the latest
+    // requested mode is applied; otherwise a slow, stale load can flash over Reset.
+    const indices = kind === "candidate" ? [1, 2] : [1];
+    for (const viewportId of MPR_VIEWPORT_IDS) {
+      for (const segmentIndex of indices) {
+        try { segmentation.config.visibility.setSegmentIndexVisibility(viewportId, { segmentationId: segmentationIdForLayer, type: csToolsEnums.SegmentationRepresentations.Labelmap }, segmentIndex, false); } catch { /* viewport is being replaced */ }
+      }
+    }
+  })().catch((error) => {
+    if (layer.volumeId === volumeId) _clearP1DemoLayer(kind);
+    throw error;
+  });
+  return layer.loading;
+}
+
+/**
+ * Read-only Phase 6.9 overlay. The candidate is loaded as its own physical
+ * NIfTI volume (never copied into the editable combined labelmap). A second
+ * label value in displayUrl marks candidate voxels that conflict with a
+ * non-target source label. The backend validates lossless RAS grid alignment.
+ */
+export async function setP1DemoOverlay(options: {
+  displayUrl: string;
+  referenceUrl: string;
+  nnInteractiveDisplayUrl?: string;
+  codexDisplayUrl?: string;
+  extraLayers?: P1DemoInfo["extra_layers"];
+  v21?: boolean;
+  targetIndex: number;
+  mode: P1DemoMode;
+  originalVisible: boolean;
+}): Promise<void> {
+  const { displayUrl, referenceUrl, nnInteractiveDisplayUrl, codexDisplayUrl, extraLayers, v21 = false, targetIndex, mode, originalVisible } = options;
+  if (!segmentationId || !currentRenderingEngine || !_activeViewerContext) throw new Error("The case labelmap is not ready.");
+  const request = p1DemoOverlayRequests.begin();
+  const context = _activeViewerContext;
+  await _loadP1DemoLayer("reference", referenceUrl, context);
+  if (!p1DemoOverlayRequests.isCurrent(request)) return;
+  if (mode === "candidate" || mode === "compare") {
+    await _loadP1DemoLayer("candidate", displayUrl, context);
+    if (!p1DemoOverlayRequests.isCurrent(request)) return;
+  }
+  if (mode === "nninteractive" || (mode === "compare" && nnInteractiveDisplayUrl)) {
+    if (!nnInteractiveDisplayUrl) throw new Error("nnInteractive mask is unavailable for this case.");
+    await _loadP1DemoLayer("nninteractive", nnInteractiveDisplayUrl, context);
+    if (!p1DemoOverlayRequests.isCurrent(request)) return;
+  }
+  if (mode === "codex" || (mode === "compare" && codexDisplayUrl && !v21)) {
+    if (!codexDisplayUrl) throw new Error("Codex Agent mask is unavailable for this case.");
+    await _loadP1DemoLayer("codex", codexDisplayUrl, context);
+    if (!p1DemoOverlayRequests.isCurrent(request)) return;
+  }
+  for (const kind of Object.keys(EXTRA_REVIEW_LAYERS) as ExtraReviewLayer[]) {
+    const url = extraLayers?.[kind]?.display_url;
+    if (url && (mode === kind || (mode === "compare" && kind === "constrained"))) {
+      await _loadP1DemoLayer(kind, url, context);
+      if (!p1DemoOverlayRequests.isCurrent(request)) return;
+    }
+  }
+  _setP1DemoVisibility(targetIndex, mode, originalVisible, v21);
+}
+
+export function clearP1DemoOverlay(targetIndex: number, originalColor: Color, originalVisible = true): void {
+  p1DemoOverlayRequests.invalidate();
+  _clearP1DemoLayer();
+  if (segmentationId) {
+    for (const viewportId of MPR_VIEWPORT_IDS) {
+      try { segmentation.config.visibility.setSegmentIndexVisibility(viewportId, { segmentationId, type: csToolsEnums.SegmentationRepresentations.Labelmap }, targetIndex, originalVisible); } catch { /* viewport not ready */ }
+    }
+    _restoreP1DemoOriginalColor(targetIndex, originalColor);
+  }
+  currentRenderingEngine?.renderViewports(MPR_VIEWPORT_IDS);
+  currentRenderingEngine?.render();
+}
+
 function _disposeViewerContext(context: ViewerResourceContext) {
   if (context.signal && context.abortListener) {
     context.signal.removeEventListener("abort", context.abortListener);
@@ -362,6 +578,8 @@ function _disposeViewerContext(context: ViewerResourceContext) {
     return;
   }
   context.disposed = true;
+  p1DemoOverlayRequests.invalidate();
+  _clearP1DemoLayer();
   const ownsActiveViewer = _activeViewerContext === context;
 
   _removeContextSegmentation(context);

@@ -81,6 +81,9 @@ def create_app():
             flush=True,
         )
 
+    from api.codex_agent import codex_agent
+
+    app.register_blueprint(codex_agent, url_prefix=f'{Constants.BASE_PATH}/api')
     app.register_blueprint(api_blueprint, url_prefix=f'{Constants.BASE_PATH}/api')
     app.register_blueprint(education_blueprint, url_prefix=f'{Constants.BASE_PATH}/api')
     app.register_blueprint(live_rooms_blueprint, url_prefix=f'{Constants.BASE_PATH}/api')

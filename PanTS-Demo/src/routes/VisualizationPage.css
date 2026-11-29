@@ -83,6 +83,40 @@
   overflow: hidden;
 }
 
+.p1-demo-menu {
+  width: min(320px, calc(100vw - 32px));
+  margin: 0;
+  padding: 8px;
+  font-size: 12px;
+}
+.p1-demo-menu__controls { display: flex; gap: 4px; align-items: center; }
+.p1-demo-menu__controls select {
+  min-width: 0;
+  flex: 1;
+  background: #1b2028;
+  color: inherit;
+  border: 1px solid rgba(255, 255, 255, .24);
+  border-radius: 5px;
+  padding: 5px;
+  font: inherit;
+}
+.p1-demo-panel__metrics { display: grid; gap: 4px; margin-top: 6px; }
+.p1-demo-source::before {
+  content: "";
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 5px;
+  border-radius: 2px;
+  background: var(--p1-demo-source-color);
+}
+.p1-demo-source--original { --p1-demo-source-color: #00dcff; }
+.p1-demo-source--candidate { --p1-demo-source-color: #ff962d; }
+.p1-demo-source--nninteractive { --p1-demo-source-color: #7ddc4b; }
+.p1-demo-source--codex, .p1-demo-source--constrained { --p1-demo-source-color: #b764ff; }
+.p1-demo-panel__error { color: #ffb4b4; }
+.p1-demo-panel__status, .p1-demo-panel__error { margin: 6px 0 0; }
+
 .vp-stage {
   flex: 1 1 auto;
   position: relative;
@@ -2134,3 +2168,13 @@
    The reticle it was aiming at is disabled at the tool-group level while a
    pointer tool is armed, and blanking the layer also blanked measurements and
    reference lines in the hovered pane only. See "One pointer, one truth". */
+
+.p1-demo-panel__inline-status { margin: 4px 0 0; font-size: 11px; line-height: 1.25; }
+.p1-demo-menu { box-sizing: border-box; width: min(560px, calc(100vw - 32px)); padding-right: 32px; }
+.p1-demo-menu__organ { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; font-size: 11px; }
+.p1-demo-menu__organ select { flex: 1; min-width: 0; background: #1b2028; color: inherit; border: 1px solid rgba(255,255,255,.24); border-radius: 5px; padding: 5px; font: inherit; }
+.p1-demo-menu__controls { min-width: 0; }
+.p1-demo-menu__model-buttons { display: flex; flex: 1 1 auto; align-items: center; gap: 3px; min-width: 0; overflow: visible; white-space: nowrap; }
+.p1-demo-menu__model-button { flex: 1 1 auto; min-width: 0; background: #1b2028; color: inherit; border: 1px solid rgba(255,255,255,.2); border-radius: 5px; padding: 4px 5px; font: inherit; font-size: 10px; cursor: pointer; white-space: nowrap; }
+.p1-demo-menu__model-button[aria-pressed="true"] { border-color: rgba(80,183,248,.9); background: rgba(80,183,248,.14); }
+.p1-demo-menu__controls > .atb__label-btn { flex: 0 0 auto; padding: 4px 6px; font-size: 10px; }

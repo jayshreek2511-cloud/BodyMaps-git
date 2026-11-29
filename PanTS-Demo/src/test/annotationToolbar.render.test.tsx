@@ -1,4 +1,5 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { useState } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { IconScribble } from "@tabler/icons-react";
 import AnnotationToolbar, { type PrimaryEditTool, type ScissorsOptions } from "../components/viewer/AnnotationToolbar";
@@ -63,6 +64,78 @@ describe("AI prompt icons", () => {
 beforeEach(() => {
 	window.localStorage.clear();
 	window.localStorage.setItem("annotation_onboarded", "true");
+});
+
+it("keeps Comparison visible when the active organ has no predictions", () => {
+	const modelComparison = <label>Organ<select aria-label="Comparison organ"><option>Stomach</option></select></label>;
+	renderToolbar({
+		hasActiveTarget: true,
+		hasTargetSegmentation: true,
+		activeStructureId: 6,
+		structures: [{ id: 6, label: "Colon" }],
+		modelComparison,
+	});
+	const aiButton = screen.getAllByRole("button").find((button) => (button.textContent ?? "").includes("✦"));
+	fireEvent.click(aiButton!);
+	expect(screen.getByRole("button", { name: "Comparison" })).toBeVisible();
+	fireEvent.click(screen.getByRole("button", { name: "Comparison" }));
+	expect(screen.getByRole("combobox", { name: "Comparison organ" })).toHaveValue("Stomach");
+});
+
+it("keeps comparison open through viewport interaction, model switching and Reset; closes only explicitly or with the pencil", async () => {
+	function ComparisonContents() {
+		const [mode, setMode] = useState("Original PanTS");
+		return <div>
+			<button type="button" aria-pressed={mode === "DartSeg"} onClick={() => setMode("DartSeg")}>DartSeg</button>
+			<button type="button" aria-pressed={mode === "nnInteractive"} onClick={() => setMode("nnInteractive")}>nnInteractive</button>
+			<button type="button" onClick={() => setMode("Original PanTS")}>Reset</button>
+			<span role="status">{mode}</span>
+		</div>;
+	}
+	const modelComparison = <ComparisonContents />;
+	const onCloseModelComparison = vi.fn();
+	const { props, rerender } = renderToolbar({
+		hasActiveTarget: true,
+		hasTargetSegmentation: true,
+		onRefineWithModel: vi.fn(async () => 0),
+		modelComparison,
+		onCloseModelComparison,
+	});
+	expect(q(/^model comparison$/i)).toBeNull();
+
+	const aiButton = screen.getAllByRole("button").find((button) => (button.textContent ?? "").includes("✦"));
+	expect(aiButton).toBeTruthy();
+	fireEvent.click(aiButton!);
+	const refineRow = screen.getByRole("button", { name: "Refine with model" });
+	const comparisonRow = screen.getByRole("button", { name: "Comparison" });
+	expect(refineRow.compareDocumentPosition(comparisonRow) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+	fireEvent.click(comparisonRow);
+	expect(screen.getByRole("status")).toHaveTextContent("Original PanTS");
+	expect(screen.getByRole("button", { name: "Close comparison" })).toBeVisible();
+	const viewerViewport = document.createElement("div");
+	document.body.appendChild(viewerViewport);
+	fireEvent.pointerDown(viewerViewport, { pointerId: 1, clientX: 40, clientY: 50 });
+	fireEvent.pointerMove(viewerViewport, { pointerId: 1, clientX: 80, clientY: 60 });
+	fireEvent.pointerUp(viewerViewport, { pointerId: 1, clientX: 80, clientY: 60 });
+	expect(screen.getByRole("button", { name: "Close comparison" })).toBeVisible();
+	viewerViewport.remove();
+	fireEvent.click(screen.getByRole("button", { name: "DartSeg" }));
+	expect(screen.getByRole("button", { name: "DartSeg" })).toHaveAttribute("aria-pressed", "true");
+	expect(screen.getByRole("button", { name: "Close comparison" })).toBeVisible();
+	fireEvent.click(screen.getByRole("button", { name: "nnInteractive" }));
+	expect(screen.getByRole("button", { name: "nnInteractive" })).toHaveAttribute("aria-pressed", "true");
+	fireEvent.click(screen.getByRole("button", { name: "Reset" }));
+	expect(screen.getByRole("status")).toHaveTextContent("Original PanTS");
+	expect(screen.getByRole("button", { name: "Close comparison" })).toBeVisible();
+	fireEvent.click(screen.getByRole("button", { name: "Close comparison" }));
+	await waitFor(() => expect(onCloseModelComparison).toHaveBeenCalledTimes(1));
+	await waitFor(() => expect(screen.queryByRole("status")).toBeNull());
+
+	fireEvent.click(aiButton!);
+	fireEvent.click(screen.getByRole("button", { name: "Comparison" }));
+	rerender(<AnnotationToolbar {...props} open={false} />);
+	await waitFor(() => expect(onCloseModelComparison).toHaveBeenCalledTimes(2));
+	expect(screen.queryByRole("status")).toBeNull();
 });
 
 describe("NO_STRUCTURE_SELECTED", () => {

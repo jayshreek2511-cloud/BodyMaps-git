@@ -2,7 +2,7 @@
 import os
 from urllib.parse import urlsplit
 
-from flask import request
+from flask import current_app, request
 from sqlalchemy import select
 
 from models.engine import session_scope
@@ -15,18 +15,22 @@ LOCAL_EMAIL = "developer@bodymaps.local"
 
 def local_development_user():
     from constants import Constants
-    if os.environ.get("BODYMAPS_LOCAL_AUTO_SIGNIN", "false").lower() != "true":
+    # LOCAL DEV ONLY: explicit opt-in plus a development marker and IPv4 loopback.
+    if os.environ.get("DEV_BYPASS_AUTH", "0") != "1":
+        return None
+    debug_mode = current_app.debug or os.environ.get("FLASK_DEBUG", "").lower() in {"1", "true"}
+    if not debug_mode:
         return None
     if os.environ.get("TRUST_PROXY", "false").lower() == "true":
         return None
     if not Constants.DATABASE_URL.startswith("sqlite:///"):
         return None
-    loopback = {"localhost", "127.0.0.1", "::1"}
-    if request.remote_addr not in {"127.0.0.1", "::1"}:
+    loopback_hosts = {"localhost", "127.0.0.1"}
+    if request.remote_addr != "127.0.0.1":
         return None
-    if urlsplit(request.host_url).hostname not in loopback:
+    if urlsplit(request.host_url).hostname not in loopback_hosts:
         return None
-    if request.headers.get("Origin") and urlsplit(request.headers["Origin"]).hostname not in loopback:
+    if request.headers.get("Origin") and urlsplit(request.headers["Origin"]).hostname not in loopback_hosts:
         return None
     with session_scope() as session:
         user = session.get(User, LOCAL_USER_ID)

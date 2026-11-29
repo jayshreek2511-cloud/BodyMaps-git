@@ -139,6 +139,8 @@ import {
     setActiveMaskEditTool,
     setActiveMeasurementTool,
     setFillOpacity,
+    setP1DemoOverlay,
+    clearP1DemoOverlay,
     setPaneSliceIndex,
     setReferenceLinesEnabled,
     setVisibilities,
@@ -173,6 +175,7 @@ import {
 } from "../helpers/CornerstoneNifti2";
 import { useSmartFill } from "../helpers/viewer/useSmartFill";
 import { hasSegmentationVolume } from "../helpers/CornerstoneNifti2";
+import { getP1DemoCase, getP1DemoDefaultTarget, getP1DemoTarget, getP1DemoTargets, p1DemoInfoUrl, p1RefinementInfoUrl, codexAgentInfoUrl, EXTRA_REVIEW_LAYERS, isKnownDuplicateP1DemoLayer, type P1DemoMode, type P1DemoInfo, type P1DemoTarget, type P1DemoOrgan } from "../helpers/p1DemoCandidate";
 import { useLevelTracing } from "../helpers/viewer/useLevelTracing";
 import { ConfirmBar } from "../components/viewer/ConfirmBar";
 import AnnotationToolbar, {
@@ -723,7 +726,7 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 			// Keep the categorical mask at full resolution even while the CT uses its fast
 			// preview. Cornerstone aligns both volumes in world space; downsampling labels
 			// creates avoidable stair-stepping and loses small structures.
-			const resParam = isHd ? "" : "?res=low";
+			const resParam = isHd || getP1DemoDefaultTarget(pantsCase)?.hasCodex ? "" : "?res=low";
 			setCtUrl(localOk || serverOnlyCase ? `${localCt}${resParam}` : hfCt);
 			// CancerVerse and AbdomenAtlas scans without a built mask open CT-only.
 			if (isLiveRoom) {
@@ -994,6 +997,7 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 
 	
 	const handleToolbarToolChange = (tool: PrimaryEditTool) => {
+		if (p1DemoReadOnly && tool !== null) return;
 		if (!viewerReady || (tool && !hasActiveTarget)) return;
 		setActiveToolbarTool(tool);
 		setEditMode(tool ? TOOLBAR_TO_EDIT_MODE[tool] ?? null : null);
@@ -1022,6 +1026,180 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 	});
 
 	const [activeSegment, setActiveSegmentState] = useState<number | null>(null);
+	const p1DemoCase = getP1DemoCase(pantsCase);
+	const p1DemoTargets = useMemo(() => getP1DemoTargets(pantsCase), [pantsCase]);
+	const [comparisonTargetOrgan, setComparisonTargetOrgan] = useState<P1DemoOrgan | null>(null);
+	const selectedP1DemoTarget = activeSegment == null
+		? getP1DemoDefaultTarget(pantsCase)
+		: getP1DemoTarget(pantsCase, activeSegment);
+	const p1DemoTarget = comparisonTargetOrgan
+		? p1DemoTargets.find((target) => target.organ === comparisonTargetOrgan) ?? null
+		: selectedP1DemoTarget;
+	const [p1DemoInfo, setP1DemoInfo] = useState<P1DemoInfo | null>(null);
+	const isV21 = p1DemoInfo?.experiment_version === 21;
+	const isBlockedV21 = isV21 && p1DemoInfo?.experiment_outcome === "BLOCKED_FOR_EXPERT_REVIEW";
+	const rejectedConstrained = isV21 && p1DemoTarget?.caseId === "PanTS_00002974";
+	const constrainedDuplicatesCodex = Boolean(p1DemoTarget && isKnownDuplicateP1DemoLayer(p1DemoTarget.caseId, p1DemoTarget.organ, "constrained"));
+	const comparisonExtraLayers = p1DemoInfo?.extra_layers?.constrained && !constrainedDuplicatesCodex
+		? { constrained: p1DemoInfo.extra_layers.constrained }
+		: undefined;
+	const reviewNames: Record<Exclude<P1DemoMode, "compare">, string> = {
+		original: "Original PanTS", candidate: "DartSeg",
+		nninteractive: "nnInteractive",
+		codex: "Codex Agent",
+		constrained: rejectedConstrained ? "ROI constrained · REJECTED" : "ROI constrained",
+		roi: EXTRA_REVIEW_LAYERS.roi.name, added: EXTRA_REVIEW_LAYERS.added.name, removed: EXTRA_REVIEW_LAYERS.removed.name,
+	};
+	const [p1DemoMode, setP1DemoMode] = useState<P1DemoMode>("original");
+	const [p1DemoApplyRevision, setP1DemoApplyRevision] = useState(0);
+	const [p1DemoError, setP1DemoError] = useState("");
+	const [p1DemoLoading, setP1DemoLoading] = useState(false);
+	const p1DemoOverlayAttemptRef = useRef(0);
+	const p1DemoAppliedTargetRef = useRef<{ target: P1DemoTarget; color: Color; visible: boolean } | null>(null);
+	// Approved P1 demo and nnInteractive pilot pairs are display-only throughout the demo.
+	const p1DemoReadOnly = Boolean(p1DemoCase);
+	const requestP1DemoMode = useCallback((mode: P1DemoMode) => {
+		setP1DemoError("");
+		setP1DemoLoading(mode !== "original");
+		setP1DemoMode(mode);
+		// Also schedules a fresh apply when the user clicks the already-selected
+		// mode, so retries and repeated Reset actions cannot leave a stuck spinner.
+		setP1DemoApplyRevision((revision) => revision + 1);
+	}, []);
+	const openP1DemoComparison = useCallback(() => {
+		const target = selectedP1DemoTarget ?? p1DemoTargets[0] ?? null;
+		setComparisonTargetOrgan(target?.organ ?? null);
+		requestP1DemoMode("original");
+	}, [selectedP1DemoTarget, p1DemoTargets, requestP1DemoMode]);
+	const closeP1DemoComparison = useCallback(() => {
+		setComparisonTargetOrgan(null);
+		requestP1DemoMode("original");
+	}, [requestP1DemoMode]);
+	const selectP1DemoComparisonOrgan = (organ: P1DemoOrgan) => {
+		setComparisonTargetOrgan(organ);
+		requestP1DemoMode("original");
+	};
+	useEffect(() => { setComparisonTargetOrgan(null); }, [p1DemoCase]);
+	const showModelOverlay = showAnnotationToolbar && Boolean(p1DemoTarget && p1DemoInfo) && p1DemoMode !== "original";
+	const p1DemoMeshCheckState = useMemo(() => {
+		if (!showModelOverlay || !p1DemoTarget) return meshCheckState;
+		const visible = meshCheckState.slice();
+		visible[p1DemoTarget.viewerSegmentId] = false;
+		return visible;
+	}, [meshCheckState, showModelOverlay, p1DemoTarget]);
+	useEffect(() => {
+		if (!showAnnotationToolbar) {
+			setP1DemoMode("original");
+			setP1DemoLoading(false);
+		}
+	}, [showAnnotationToolbar]);
+	useEffect(() => {
+		const previous = p1DemoAppliedTargetRef.current;
+		if (previous) clearP1DemoOverlay(previous.target.viewerSegmentId, previous.color, previous.visible);
+		p1DemoAppliedTargetRef.current = null;
+		setP1DemoInfo(null);
+		setP1DemoMode("original");
+		setP1DemoError("");
+		setP1DemoLoading(false);
+		if (!p1DemoTarget) return;
+		const controller = new AbortController();
+				const fetchInfo = async (url: string): Promise<P1DemoInfo> => {
+			const response = await fetch(url, { signal: controller.signal, cache: "no-store" });
+			if (!response.ok) throw new Error((await response.json().catch(() => ({}))).error ?? `Mask unavailable (${response.status}).`);
+			return response.json() as Promise<P1DemoInfo>;
+		};
+		const legacyUrl = p1DemoTarget.hasLegacyCandidate ? p1DemoInfoUrl(API_BASE, p1DemoTarget) : null;
+		if (p1DemoTarget.hasCodex) {
+			fetchInfo(codexAgentInfoUrl(API_BASE, p1DemoTarget)).then((info) => {
+				if (controller.signal.aborted) return;
+				if (info.case_id !== p1DemoTarget.caseId || info.organ !== p1DemoTarget.organ ||
+					info.viewer_segment_id !== p1DemoTarget.viewerSegmentId || !info.codex_display_url || !info.codex_mesh_url) {
+					throw new Error("Codex Agent source does not match the selected case and organ.");
+				}
+				setP1DemoInfo(info);
+			}).catch((error: unknown) => {
+				if (!controller.signal.aborted) setP1DemoError(error instanceof Error ? error.message : "Codex Agent source unavailable.");
+			});
+			return () => controller.abort();
+		}
+		const refinementUrl = p1DemoTarget.hasRefinement ? p1RefinementInfoUrl(API_BASE, p1DemoTarget) : null;
+		Promise.all([
+			legacyUrl ? fetchInfo(legacyUrl) : Promise.resolve(null),
+			refinementUrl ? fetchInfo(refinementUrl) : Promise.resolve(null),
+		]).then(([legacyInfo, refinementInfo]) => {
+			const info = legacyInfo ?? refinementInfo;
+			if (!info) throw new Error("No approved mask source is available for this case.");
+			if (info.case_id !== p1DemoTarget.caseId || info.organ !== p1DemoTarget.organ || info.viewer_segment_id !== p1DemoTarget.viewerSegmentId) throw new Error("Mask provenance did not match the selected case and organ.");
+			if (refinementInfo) {
+				if (refinementInfo.case_id !== p1DemoTarget.caseId || refinementInfo.organ !== p1DemoTarget.organ || !refinementInfo.nninteractive_display_url || !refinementInfo.nninteractive_mesh_url) throw new Error("nnInteractive mask provenance did not match the selected case and organ.");
+				setP1DemoInfo({
+					...info,
+					nninteractive_display_url: refinementInfo.nninteractive_display_url,
+					 candidate_mesh_url: refinementInfo.candidate_mesh_url,
+					 reference_mesh_url: refinementInfo.reference_mesh_url,
+					nninteractive_mesh_url: refinementInfo.nninteractive_mesh_url,
+					nninteractive_voxels: refinementInfo.nninteractive_voxels,
+					nninteractive_volume_ml: refinementInfo.nninteractive_volume_ml,
+					nninteractive_dice_agreement: refinementInfo.nninteractive_dice_agreement,
+					refinement_qc_status: refinementInfo.qc_status,
+					geometry_status: refinementInfo.geometry_status,
+				});
+			} else {
+				setP1DemoInfo(info);
+			}
+		}).catch((error: unknown) => {
+			if (controller.signal.aborted) return;
+			setP1DemoError(error instanceof Error ? error.message : "Mask source unavailable.");
+		});
+		return () => controller.abort();
+	}, [p1DemoTarget?.caseId, p1DemoTarget?.viewerSegmentId]);
+	useEffect(() => {
+		if (!showModelOverlay || !p1DemoTarget || !p1DemoInfo || !viewerReady) {
+			const previous = p1DemoAppliedTargetRef.current;
+			if (previous) {
+				const id = previous.target.viewerSegmentId;
+				clearP1DemoOverlay(id, labelColorMap[id] ?? previous.color, checkState[id] ?? previous.visible);
+				p1DemoAppliedTargetRef.current = null;
+			}
+			return;
+		}
+		const originalColor = labelColorMap[p1DemoTarget.viewerSegmentId] ?? [56, 189, 248, 255];
+		const originalVisible = checkState[p1DemoTarget.viewerSegmentId] !== false;
+		p1DemoAppliedTargetRef.current = { target: p1DemoTarget, color: originalColor, visible: originalVisible };
+		const attempt = ++p1DemoOverlayAttemptRef.current;
+		setP1DemoLoading(true);
+		setP1DemoError("");
+		setP1DemoOverlay({
+			displayUrl: p1DemoInfo.display_url,
+			referenceUrl: p1DemoInfo.reference_display_url,
+nnInteractiveDisplayUrl: p1DemoInfo.nninteractive_display_url,
+			codexDisplayUrl: p1DemoInfo.codex_display_url,
+			extraLayers: comparisonExtraLayers,
+			v21: p1DemoInfo.experiment_version === 21,
+targetIndex: p1DemoTarget.viewerSegmentId,
+			mode: p1DemoMode,
+			// The explicit demo source controls must show the selected masks even
+			// if the ordinary organ checkbox was previously turned off.
+			originalVisible: true,
+		}).then(() => {
+			if (p1DemoOverlayAttemptRef.current === attempt) setP1DemoLoading(false);
+		}).catch((error: unknown) => {
+			if (p1DemoOverlayAttemptRef.current !== attempt) return;
+			setP1DemoLoading(false);
+			setP1DemoError(error instanceof Error ? error.message : "The selected mask could not be shown.");
+		});
+		return () => {
+			if (p1DemoOverlayAttemptRef.current === attempt) p1DemoOverlayAttemptRef.current += 1;
+		};
+	}, [p1DemoTarget, p1DemoInfo, p1DemoMode, p1DemoApplyRevision, viewerReady, checkState, labelColorMap, showModelOverlay]);
+	useEffect(() => {
+		if (!p1DemoReadOnly) return;
+		if (activeToolbarTool !== null) setActiveToolbarTool(null);
+		if (editMode !== null) setEditMode(null);
+		if (activeMeasureTool !== null) setActiveMeasurementTool(null);
+		setActiveMaskEditTool(null);
+		releasePrimaryMouseTools();
+	}, [p1DemoReadOnly, activeToolbarTool, editMode, activeMeasureTool]);
 	const [levelTraceTolerance, setLevelTraceTolerance] = useState(50);
 	const [levelTraceOperation, setLevelTraceOperation] = useState<LevelTraceOperation>("fillInside");
 	const [segmentColorsHex, setSegmentColorsHex] = useState<Record<number, string>>({});
@@ -1041,6 +1219,11 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 
 	// map paint/erase/scissors toolbar selection onto the existing Cornerstone tool wiring
 	useEffect(() => {
+		if (p1DemoReadOnly) {
+			setActiveMaskEditTool(null);
+			releasePrimaryMouseTools();
+			return;
+		}
 	if (activeToolbarTool === "paint" || activeToolbarTool === "erase") {
 		setActiveMeasurementTool(null);
 		setActiveMaskEditTool(activeToolbarTool === "paint" ? EDIT_BRUSH : EDIT_ERASER);
@@ -1648,6 +1831,7 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 		AI_PROMPT_TOOLS.forEach((s) => s.cancel());
 	}, []);
 	const handleRefineWithModel = useCallback(async (signal: AbortSignal) => {
+		if (p1DemoReadOnly) throw new Error("Model refinement is disabled for the Phase 6.9 display-only cases.");
 		const targetCase = caseId || sessionId;
 		if (promptToolBusy) throw new Error("The model is already working on another interaction.");
 		if (activeSegment == null) throw new Error("Pick a structure to refine first.");
@@ -1666,7 +1850,7 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 		} finally {
 			setPromptToolBusy(false);
 		}
-	}, [caseId, sessionId, promptToolBusy, activeSegment, isLocalNifti, isDicom, hdReady]);
+	}, [caseId, sessionId, promptToolBusy, activeSegment, isLocalNifti, isDicom, hdReady, p1DemoReadOnly]);
 	// Esc while a run is up stops the run. The handler above deliberately stands
 	// down while `promptToolBusy` (it must not deselect the tool mid-request),
 	// which used to leave that whole window with no keyboard way out at all.
@@ -1690,6 +1874,7 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 	// identically. Kept as stable useCallbacks — they feed a window-level
 	// keydown effect that re-binds whenever they change identity.
 	const handleAiToolKey = useCallback((key: "p" | "b" | "s") => {
+		if (p1DemoReadOnly) return;
 		// Same gate as the ribbon clicks (hasActiveTarget, declared later, is
 		// exactly `activeSegment != null`).
 		if (!viewerReady || activeSegment == null) return;
@@ -1698,7 +1883,7 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 		// AI prompt tools take the mouse back from brush modes; TOOLBAR_TO_EDIT_MODE
 		// has no entry for them, so this is always null for this key family.
 		setEditMode(null);
-	}, [viewerReady, activeSegment]);
+	}, [viewerReady, activeSegment, p1DemoReadOnly]);
 	const handleToggleAiNegative = useCallback(() => {
 		setAiNegative((v) => !v);
 	}, []);
@@ -2457,6 +2642,7 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 	const isDatasetScan = !sessionId && !isLocalNifti && !isDicom && !isReconstruction && !isLiveRoom
 		&& !isSoloChallenge && !isQuizPractice && /^(\d+|PanTS_?\d+|CV_?\d+|BDMAP_?\d+)$/i.test(String(caseId));
 	const saveOperation = useCallback(async () => {
+		if (p1DemoCase) throw new Error("Saving is disabled for the four Phase 6.9 review cases. This demo never writes candidate or original annotations.");
 		const targetId = caseId || sessionId;
 		if (isDatasetScan) {
 			// "Save to computer". The shared save runs this too, only to clear the unsaved state: no download then.
@@ -2476,7 +2662,7 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 			sessionRef.current?.log("edit", `Save failed: ${e instanceof Error ? e.message : "Unknown error"}`, 2000);
 			throw e;
 		}
-	}, [caseId, sessionId, hdReady, isDatasetScan, isLocalNifti, isDicom, isReconstruction, isLiveRoom, isSoloChallenge, isQuizPractice, ownerId, enhanceSettling, enhance.state]);
+	}, [caseId, sessionId, hdReady, isDatasetScan, isLocalNifti, isDicom, isReconstruction, isLiveRoom, isSoloChallenge, isQuizPractice, ownerId, enhanceSettling, enhance.state, p1DemoCase]);
 	const { state: saveState, save: triggerSave, markEdited } = useSegmentationSave(
 		`${ownerId}:${caseId || sessionId}:${isLocalNifti}:${isDicom}:${isReconstruction}`, saveOperation,
 	);
@@ -4011,7 +4197,7 @@ function VisualizationPage({ liveRoom, soloChallenge, quizPractice }: Visualizat
 	useDialogFocus(annotateHdLoading, hdOverlayRef, { initialFocus: hdCancelRef, onEscape: cancelAnnotateHd, lockScroll: false });
 	const handleAnnotateClick = () => {
 		if (collaborationDisabled || enhanceSettling) return;
-		const hdReadyNow = isHd || enhance.state === "done";
+		const hdReadyNow = isHd || enhance.state === "done" || Boolean(p1DemoTarget?.hasCodex);
 		if (hdReadyNow) {
 			handleToggleAnnotationToolbar();
 			return;
@@ -4345,6 +4531,59 @@ const aiAvailableOrgans = useMemo(() => {
 			</MessagePage>
 		);
 	}
+
+
+	const comparisonModes: Exclude<P1DemoMode, "compare">[] = ["original"];
+	if (p1DemoInfo?.display_url && p1DemoInfo.candidate_mesh_url) comparisonModes.push("candidate");
+	if (p1DemoInfo?.nninteractive_display_url && p1DemoInfo.nninteractive_mesh_url) comparisonModes.push("nninteractive");
+	if (!isBlockedV21 && p1DemoInfo?.codex_display_url && p1DemoInfo.codex_mesh_url) comparisonModes.push("codex");
+	if (comparisonExtraLayers?.constrained?.display_url && comparisonExtraLayers.constrained.mesh_url) comparisonModes.push("constrained");
+	const canCompareModels = comparisonModes.length > 1;
+	const modelComparison = p1DemoCase && p1DemoTargets.length > 0 ? (
+		<div className="p1-demo-menu">
+			<label className="p1-demo-menu__organ">
+				<span>Organ</span>
+				<select
+					aria-label="Comparison organ"
+					value={p1DemoTarget?.organ ?? p1DemoTargets[0].organ}
+					onChange={(event) => selectP1DemoComparisonOrgan(event.target.value as P1DemoOrgan)}
+				>
+					{p1DemoTargets.map((target) => <option key={target.organ} value={target.organ}>{target.organ === "stomach" ? "Stomach" : "Colon"}</option>)}
+				</select>
+			</label>
+			<div className="p1-demo-menu__controls">
+				<div className="p1-demo-menu__model-buttons" role="group" aria-label="Segmentation source">
+					{comparisonModes.map((source) => (
+						<button
+							key={source}
+							className={`p1-demo-menu__model-button p1-demo-source p1-demo-source--${source}`}
+							type="button"
+							aria-pressed={p1DemoMode === source}
+							onClick={() => requestP1DemoMode(source)}
+						>{reviewNames[source]}</button>
+					))}
+					{canCompareModels && (
+						<button
+							className="p1-demo-menu__model-button"
+							type="button"
+							aria-pressed={p1DemoMode === "compare"}
+							onClick={() => requestP1DemoMode("compare")}
+						>Compare</button>
+					)}
+				</div>
+				<button className="atb__label-btn" type="button" onClick={() => requestP1DemoMode("original")}>Reset</button>
+			</div>
+			{p1DemoError ? (
+				<p className="p1-demo-panel__error p1-demo-panel__inline-status" role="alert" title={p1DemoError}>Prediction unavailable</p>
+			) : p1DemoLoading || !p1DemoInfo ? (
+				<p className="p1-demo-panel__status p1-demo-panel__inline-status" role="status">{p1DemoLoading ? "Updating display…" : "Checking available predictions…"}</p>
+			) : (
+				<p className="p1-demo-panel__status p1-demo-panel__inline-status" role="status">
+					{isBlockedV21 ? "BLOCKED_FOR_EXPERT_REVIEW" : p1DemoInfo.nninteractive_display_url || p1DemoInfo.codex_display_url ? "REVIEW_REQUIRED" : p1DemoInfo.qc_status || "REVIEW_REQUIRED"}
+				</p>
+			)}
+		</div>
+	) : null;
 
 	return (
 		<div
@@ -5461,7 +5700,7 @@ const aiAvailableOrgans = useMemo(() => {
 									<span>(switch to Volume rendering above)</span>
 								</div>
 											) : (
-								<SegmentationMeshViewer caseId={caseId} isSession={!!sessionId && !pantsCase} crosshairMm={crosshairMm} checkState={meshCheckState} loading={loading} opacity={opacityValue} customOrgans={customOrgans} editedOrgans={editedCatalogOrgans} maskRevisions={maskRevisions} labelColorMap={labelColorMap} onSwitchToVolume={() => setThreeDMode("volume")} />
+							<SegmentationMeshViewer caseId={caseId} isSession={!!sessionId && !pantsCase} crosshairMm={crosshairMm} checkState={p1DemoMeshCheckState} loading={loading} fitVisible={showModelOverlay} opacity={opacityValue} customOrgans={customOrgans} editedOrgans={editedCatalogOrgans} maskRevisions={maskRevisions} labelColorMap={labelColorMap} p1DemoCandidate={showModelOverlay && p1DemoInfo ? { url: p1DemoInfo.candidate_mesh_url, referenceUrl: p1DemoInfo.reference_mesh_url, conflictUrl: p1DemoInfo.conflict_mesh_url, nnInteractiveUrl: p1DemoInfo.nninteractive_mesh_url ?? null, codexUrl: p1DemoInfo.codex_mesh_url, v21: isV21, extraLayers: comparisonExtraLayers } : null} p1DemoMode={showModelOverlay ? p1DemoMode : "original"} p1DemoTargetVisible={showModelOverlay} onSwitchToVolume={() => setThreeDMode("volume")} />
 							)}
 						</div>
 						{!loading && (
@@ -5791,6 +6030,9 @@ const aiAvailableOrgans = useMemo(() => {
 			)}
 			<AnnotationToolbar
 				open={showAnnotationToolbar}
+				modelComparison={modelComparison}
+				onOpenModelComparison={openP1DemoComparison}
+				onCloseModelComparison={closeP1DemoComparison}
 				disabled={promptToolBusy}
 				hasSegments={hasSegments}
 				hasActiveTarget={hasActiveTarget}

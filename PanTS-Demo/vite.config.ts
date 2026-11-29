@@ -1,7 +1,6 @@
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { defineConfig, loadEnv } from "vite";
-import topLevelAwait from 'vite-plugin-top-level-await';
 import wasm from 'vite-plugin-wasm';
 import { staticSummaryPlugin } from "./src/seo/staticSummary";
 
@@ -11,7 +10,10 @@ import { staticSummaryPlugin } from "./src/seo/staticSummary";
 const env = loadEnv('development', process.cwd(), '');
 
 export default defineConfig({
-	plugins: [react(), tailwindcss(), wasm(), topLevelAwait(), staticSummaryPlugin()],
+	// The build target is `esnext`, whose browser baseline supports native module
+	// top-level await. Avoid the legacy SWC transform here: its installed SWC AST
+	// printer crashes during bundle generation with "missing field `type`".
+	plugins: [react(), tailwindcss(), wasm(), staticSummaryPlugin()],
 	resolve: {
 		extensions: ['.js', '.jsx', '.ts', '.tsx', '.json', '.wasm'], // add .wasm
 	},

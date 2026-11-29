@@ -28,6 +28,12 @@ class Constants:
     # api_blueprint variables
     BASE_PATH = os.environ.get('BASE_PATH', '/')
     PANTS_PATH = os.environ.get('PANTS_PATH')
+    # Optional local multi-root catalog; unset values preserve the standard dataset layout.
+    PANTS_METADATA_PATH = os.environ.get('PANTS_METADATA_PATH')
+    PANTS_LABEL_ROOT = os.environ.get('PANTS_LABEL_ROOT')
+    PANTS_CT_ROOTS = tuple(p.strip() for p in os.environ.get('PANTS_CT_ROOTS', '').split(';') if p.strip())
+    PANTS_CT_MANIFEST = os.environ.get('PANTS_CT_MANIFEST')
+    PANTS_LOCAL_COMPLETE_ONLY = os.environ.get('PANTS_LOCAL_COMPLETE_ONLY', '0').strip().lower() in ('1', 'true', 'yes')
     # Explicit dataset-input convention; uploads/model outputs use viewer IDs.
     PANTS_LABEL_SCHEMA = os.environ.get('PANTS_LABEL_SCHEMA', 'ipantsmini-v1')
     # Second dataset (CT-only, no masks yet). CV_%08d ids, CSV metadata.

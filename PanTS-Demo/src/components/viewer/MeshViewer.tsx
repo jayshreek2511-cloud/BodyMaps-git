@@ -4,6 +4,7 @@ import { registerMeshRoot } from "../../helpers/viewer/meshCapture";
 import { Component, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 import { Box3, Group, Object3D, Vector3 } from "three";
 import { APP_CONSTANTS } from "../../helpers/constants";
+import { EXTRA_REVIEW_LAYERS, type ExtraReviewLayer, type P1DemoInfo, type P1DemoMode } from "../../helpers/p1DemoCandidate";
 import { cornerstoneLpsMmToThree, type Vec3 } from "../../helpers/utils";
 import type { MeshManifest } from "../../types";
 import { OrganMesh } from "./OrganMesh";
@@ -118,6 +119,10 @@ type SegmentationMeshViewerProps = {
   // Uploaded scans have no pre-baked meshes; fetch from the session route, which
   // builds them on demand from the session's combined_labels.
   isSession?: boolean;
+  /** Demo-only, immutable meshes returned by the local P1 candidate API. */
+  p1DemoCandidate?: { url: string; referenceUrl?: string; conflictUrl?: string | null; nnInteractiveUrl?: string | null; codexUrl?: string | null; v21?: boolean; extraLayers?: P1DemoInfo["extra_layers"] } | null;
+  p1DemoMode?: P1DemoMode;
+  p1DemoTargetVisible?: boolean;
 };
 
 function MeshUnavailableState({ onSwitchToVolume }: Pick<SegmentationMeshViewerProps, "onSwitchToVolume">) {
@@ -155,7 +160,7 @@ export function SegmentationMeshViewer(props: SegmentationMeshViewerProps) {
   return <CaseMeshViewer key={`${props.isSession ? "session" : "case"}:${props.caseId}`} {...props} />;
 }
 
-function CaseMeshViewer({ caseId, checkState, loading, opacity, crosshairMm, customOrgans = [], editedOrgans = [], maskRevisions = {}, fitVisible = false, labelColorMap = {}, onSwitchToVolume, isSession = false}: SegmentationMeshViewerProps) {
+function CaseMeshViewer({ caseId, checkState, loading, opacity, crosshairMm, customOrgans = [], editedOrgans = [], maskRevisions = {}, fitVisible = false, labelColorMap = {}, onSwitchToVolume, isSession = false, p1DemoCandidate = null, p1DemoMode = "original", p1DemoTargetVisible = true}: SegmentationMeshViewerProps) {
   const [manifest, setManifest] = useState<MeshManifest | null>(null);
   const [manifestError, setManifestError] = useState(false);
   const [manifestAttempt, setManifestAttempt] = useState(0);
@@ -166,6 +171,8 @@ function CaseMeshViewer({ caseId, checkState, loading, opacity, crosshairMm, cus
   const paneRef = useRef<HTMLElement | null>(null);
   const focusAfterRetry = useRef(false);
   const [canvasAttempt, setCanvasAttempt] = useState(0);
+  const [p1DemoMeshRevision, setP1DemoMeshRevision] = useState(0);
+  const onP1DemoMeshLoaded = useCallback(() => setP1DemoMeshRevision((revision) => revision + 1), []);
   useEffect(() => {
     if (manifest && !manifestError && focusAfterRetry.current && paneRef.current) {
       paneRef.current.focus();
@@ -215,7 +222,7 @@ function CaseMeshViewer({ caseId, checkState, loading, opacity, crosshairMm, cus
   const failedOrgans = organs.filter((organ) => meshStates[organ.id] === "failed");
   const loadingCount = organs.filter((organ) => meshStates[organ.id] === "loading").length;
   const queuedCount = organs.filter((organ) => meshStates[organ.id] === "queued").length;
-  const fitSignature = `${loadedCount}:${organs.map((organ) => `${organ.id}-${!!checkState[organ.id]}`).join(",")}:${customOrgans.map((organ) => `${organ.id}-${!!checkState[organ.id]}`).join(",")}`;
+  const fitSignature = `${p1DemoMode}:${p1DemoTargetVisible}:${p1DemoMeshRevision}:${loadedCount}:${organs.map((organ) => `${organ.id}-${!!checkState[organ.id]}`).join(",")}:${customOrgans.map((organ) => `${organ.id}-${!!checkState[organ.id]}`).join(",")}`;
   const onLoaded = useCallback((id: number) => {
     setMeshStates((states) => states[id] !== "loading" ? states
       : admitQueuedMeshes({ ...states, [id]: "loaded" }, organIds.current));
@@ -313,6 +320,70 @@ function CaseMeshViewer({ caseId, checkState, loading, opacity, crosshairMm, cus
                     manifestCenter={manifest.center as [number, number, number]}
                   />
                 ))}
+                {p1DemoCandidate && (p1DemoMode === "original" || p1DemoMode === "compare") && p1DemoTargetVisible && p1DemoCandidate.referenceUrl && (
+                  <Suspense fallback={null}>
+                    <OrganMesh
+                      organ={{ id: 249, key: "p1_original_reference", name: "Original PanTS Annotation", color: "#00dcff", url: p1DemoCandidate.referenceUrl, vertices: 0, faces: 0 }}
+                      visible
+                      opacity={opacity / 100}
+                      color={[0, 220, 255, 255]}
+                      onLoaded={onP1DemoMeshLoaded}
+                    />
+                  </Suspense>
+                )}
+                {p1DemoCandidate && (p1DemoMode === "candidate" || p1DemoMode === "compare") && p1DemoTargetVisible && (
+                  <Suspense fallback={null}>
+                    <OrganMesh
+                      organ={{ id: 250, key: "p1_dartseg_candidate", name: "DartSeg Candidate", color: "#ff962d", url: p1DemoCandidate.url, vertices: 0, faces: 0 }}
+                      visible
+                      opacity={opacity / 100}
+                      color={[255, 150, 45, 255]}
+                      onLoaded={onP1DemoMeshLoaded}
+                    />
+                    {p1DemoCandidate.conflictUrl && (
+                      <OrganMesh
+                        organ={{ id: 251, key: "p1_dartseg_conflicts", name: "Candidate overlaps other labels", color: "#f537a5", url: p1DemoCandidate.conflictUrl, vertices: 0, faces: 0 }}
+                        visible
+                        opacity={opacity / 100}
+                        color={[245, 55, 165, 255]}
+                        onLoaded={onP1DemoMeshLoaded}
+                      />
+                    )}
+                  </Suspense>
+                )}
+                {p1DemoCandidate?.nnInteractiveUrl && (p1DemoMode === "nninteractive" || p1DemoMode === "compare") && p1DemoTargetVisible && (
+                  <Suspense fallback={null}>
+                    <OrganMesh
+                      organ={{ id: 252, key: "p1_nninteractive_refined", name: "nnInteractive refined — REVIEW_REQUIRED", color: "#7ddc4b", url: p1DemoCandidate.nnInteractiveUrl, vertices: 0, faces: 0 }}
+                      visible
+                      opacity={opacity / 100}
+                      color={[125, 220, 75, 255]}
+                      onLoaded={onP1DemoMeshLoaded}
+                    />
+                  </Suspense>
+                )}
+                {p1DemoCandidate?.codexUrl && (p1DemoMode === "codex" || (p1DemoMode === "compare" && !p1DemoCandidate.v21)) && p1DemoTargetVisible && (
+                  <Suspense fallback={null}>
+                    <OrganMesh
+                      organ={{ id: 253, key: "codex_agent_v18", name: "Codex Agent v18", color: "#b764ff", url: p1DemoCandidate.codexUrl, vertices: 0, faces: 0 }}
+                      visible
+                      opacity={opacity / 100}
+                      color={[183, 100, 255, 255]}
+                      onLoaded={onP1DemoMeshLoaded}
+                    />
+                  </Suspense>
+                )}
+                {p1DemoTargetVisible && (Object.keys(EXTRA_REVIEW_LAYERS) as ExtraReviewLayer[]).map((kind, index) => {
+                  const url = p1DemoCandidate?.extraLayers?.[kind]?.mesh_url;
+                  if (!url || (p1DemoMode !== kind && !(p1DemoMode === "compare" && kind === "constrained"))) return null;
+                  const { name, rgb } = EXTRA_REVIEW_LAYERS[kind];
+                  return (
+                    <Suspense key={kind} fallback={null}>
+                      <OrganMesh organ={{ id: 254 + index, key: kind, name, color: "rgb(" + rgb.join(",") + ")", url, vertices: 0, faces: 0 }}
+                        visible opacity={opacity / 100} color={[...rgb, 255]} onLoaded={onP1DemoMeshLoaded} />
+                    </Suspense>
+                  );
+                })}
               </group>
             </Bounds>
             {crosshairPosition && manifest.bounds && (

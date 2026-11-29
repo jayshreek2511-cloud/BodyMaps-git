@@ -934,3 +934,8 @@
     border-color: transparent;
     color: rgba(8, 9, 11, 0.6);
 }
+
+.atb-comparison-flyout { position: relative; }
+.atb-comparison-flyout__close { position: absolute; z-index: 1; top: 4px; right: 6px; display: grid; width: 24px; height: 24px; place-items: center; padding: 0; border: 0; border-radius: 4px; background: transparent; color: rgba(255,255,255,.8); cursor: pointer; }
+.atb-comparison-flyout__close:hover { background: rgba(255,255,255,.12); color: #fff; }
+.atb-comparison-flyout__close:focus-visible { outline: 2px solid #74c0fc; outline-offset: 1px; }

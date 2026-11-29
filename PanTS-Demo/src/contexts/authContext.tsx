@@ -280,13 +280,30 @@ const unanswered = (status: number) => status === 429 || status >= 500;
 
 const AuthContext = createContext<AuthContextValue | null>(null);
 
+// LOCAL DEV ONLY: Vite replaces DEV with false in production; MODE excludes tests.
+const DEV_BYPASS_AUTH = import.meta.env.DEV
+	&& import.meta.env.MODE === "development"
+	&& import.meta.env.VITE_DEV_BYPASS_AUTH === "true";
+const LOCAL_DEV_USER: AuthUser = {
+	id: "00000000-0000-0000-0000-000000000001",
+	email: "developer@bodymaps.local",
+	name: "Local Dev",
+	hasCustomName: true,
+	avatarUrl: null,
+	emailNotifications: false,
+	emailVerified: true,
+	plan: "enterprise",
+	profile: { accountType: "researcher", organization: null, occupation: null, roleDescription: null },
+	roles: [],
+};
+
 export function AuthProvider({ children }: { children: ReactNode }) {
-	const [user, setUser] = useState<AuthUser | null>(null);
-	const [loading, setLoading] = useState(true);
+	const [user, setUser] = useState<AuthUser | null>(() => DEV_BYPASS_AUTH ? LOCAL_DEV_USER : null);
+	const [loading, setLoading] = useState(!DEV_BYPASS_AUTH);
 	const sessionRevision = useRef(0);
 	const refreshSequence = useRef(0);
 	const lastSessionCheck = useRef(0);
-	const currentUser = useRef<AuthUser | null>(null);
+	const currentUser = useRef<AuthUser | null>(DEV_BYPASS_AUTH ? LOCAL_DEV_USER : null);
 	const historyRevision = useRef(0);
 	const [authPrompt, setAuthPrompt] = useState<{ open: boolean; mode: AuthMode }>({
 		open: false, mode: "signin",
@@ -346,7 +363,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 						return;
 					}
 					if (res.status === 401) {
-						acceptUser(null);
+						acceptUser(DEV_BYPASS_AUTH ? LOCAL_DEV_USER : null);
 						return;
 					}
 					retry = unanswered(res.status);
@@ -373,7 +390,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 		// them before initial authentication can expose any protected viewer.
 		clearLocalNiftiFile();
 		clearLocalDicomFiles();
-		setRecentUploadsAccount(null);
+		setRecentUploadsAccount(DEV_BYPASS_AUTH ? LOCAL_DEV_USER.id : null);
 		void refreshMe();
 		return () => { sessionRevision.current += 1; setRecentUploadsAccount(null); };
 	}, [refreshMe]);
@@ -457,7 +474,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 	const providersUnknown = oauthProviders === null;
 	const [providersAsk, setProvidersAsk] = useState(0);
 	useEffect(() => {
-		if (!providersUnknown) return;
+		if (DEV_BYPASS_AUTH || !providersUnknown) return;
 		let cancelled = false;
 		authFetch("/api/auth/oauth/providers")
 			.then((r) => (r.ok ? r.json() : unanswered(r.status) ? null : { google: false, github: false }))
@@ -484,7 +501,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 	// Sign-in mode: the failure message tells them what to do, and the signup
 	// side's terms fine print would be noise on top of an error.
 	useEffect(() => {
-		if (oauthError) setAuthPrompt({ open: true, mode: "signin" });
+		if (oauthError && !DEV_BYPASS_AUTH) setAuthPrompt({ open: true, mode: "signin" });
 	}, [oauthError]);
 
 	// Cross-tab: another tab signed in/out -> re-check.
@@ -635,6 +652,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 	}, []);
 
 	const signOut = useCallback(async () => {
+		if (DEV_BYPASS_AUTH) return; // LOCAL DEV ONLY: keep the local identity active.
 		// Notify other tabs only after the cookie/session has been revoked. An
 		// earlier ping lets those tabs restore the still-valid session again.
 		const res = await authFetch("/api/auth/logout", { method: "POST" });
@@ -649,6 +667,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 	}, [acceptUser]);
 
 	const promptAuth = useCallback((mode: AuthMode = "signin") => {
+		if (DEV_BYPASS_AUTH) return; // LOCAL DEV ONLY: never open sign-in UI.
 		track("auth_open_modal");
 		setAuthPrompt({ open: true, mode });
 	}, []);

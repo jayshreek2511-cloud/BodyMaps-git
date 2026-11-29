@@ -1,0 +1,3 @@
+# Historical experiment source archive
+
+Source-only copies of standalone Python, TypeScript, JavaScript, and MJS scripts from the local PanTS P1 experiment folders and the local v18 synthetic MCP run. The source folders and original files were left unchanged. This archive intentionally excludes CT volumes, masks, predictions, review images, CSV results, reports, model weights, databases, virtual environments, logs, and other generated data. Some scripts refer to local data paths and require the original local datasets and dependencies to run. Case IDs that appear in code are dataset pseudonyms, not patient names.
